@@ -49,4 +49,5 @@ runs:
         # Outside the job script's temp dir, so later steps can save or inspect the workspace.
         CLACTION_RUNNER_HOME: ${{ runner.temp }}/claction-home
         CLACTION_BASE_DIR: ${{ runner.temp }}/claction-workspace
-      run: bash "$GITHUB_ACTION_PATH/job.sh"
+      # exec: this step's shell becomes the job script, then the runner (see job.sh).
+      run: exec bash "$GITHUB_ACTION_PATH/job.sh"

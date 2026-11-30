@@ -6,10 +6,17 @@
 # GitHub Actions job (which needs `id-token: write`) or under the e2e fake GitHub,
 # which provides the same OIDC request variables.
 #
-# On SIGTERM/SIGINT (job cancelled, or e2e teardown) the runner stops taking work and,
-# CLACTION_DEFER_SHUTDOWN_MIN later (default 0.05 min = 3 s), parks its session
-# server-side, so the user's next message resumes it. (A plain drain would re-queue it
-# as if the runner had crashed, and another runner would pick it up.)
+# The script ends by exec-ing the runner, and action.yml exec-s the script, so the step's
+# shell, this script and the runner are one process. Linux shows a process's environment as
+# it was at its last exec (/proc/<pid>/environ, readable by any process of the same user), so
+# once the runner starts, no process left in the step still holds the job's OIDC request
+# token. Hosted runners also give the job passwordless sudo, so a session can always act as
+# the job itself; this narrows what leaks by accident, it isn't a sandbox (see README).
+#
+# Signals reach the runner directly. On SIGTERM/SIGINT (job cancelled, or e2e teardown) it
+# stops taking work and, CLACTION_DEFER_SHUTDOWN_MIN later (default 0.05 min = 3 s), parks
+# its session server-side, so the user's next message resumes it. (A plain drain would
+# re-queue it as if the runner had crashed, and another runner would pick it up.)
 #
 # Required: CLACTION_ORDER_ID, CLACTION_API_URL,
 #           ACTIONS_ID_TOKEN_REQUEST_URL, ACTIONS_ID_TOKEN_REQUEST_TOKEN
@@ -27,8 +34,9 @@ set -euo pipefail
 log() { echo "[claction] $*" >&2; }
 mask() { if [[ -n "${GITHUB_ACTIONS:-}" ]]; then echo "::add-mask::$1"; fi; }
 
+# Holds the work order, which is single-use and expires within minutes; the exec below drops
+# any EXIT trap, so the folder is left for the machine's own cleanup.
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
 umask 077
 
 log "requesting OIDC token"
@@ -58,7 +66,7 @@ base_dir="${CLACTION_BASE_DIR:-$work/workspace}"
 mkdir -p "$base_dir"
 
 log "starting runner (HOME=$HOME)"
-"${CLAUDE_BIN:-claude}" self-hosted-runner \
+exec "${CLAUDE_BIN:-claude}" self-hosted-runner \
   --environment-secret-file "$work/work-order" \
   --capacity 1 \
   --base-dir "$base_dir" \
@@ -67,22 +75,4 @@ log "starting runner (HOME=$HOME)"
   --release-idle-session-min "${CLACTION_IDLE_MIN:-2}" \
   --kill-session-after-min "${CLACTION_MAX_MIN:-10}" \
   --defer-shutdown-max-min "${CLACTION_DEFER_SHUTDOWN_MIN:-0.05}" \
-  "$@" &
-runner=$!
-
-# Forward a stop to the runner (once) and wait for it to drain.
-stopping=""
-stop() {
-  [[ -n "$stopping" ]] && return
-  stopping=1
-  log "stopping: asking the runner to park its session"
-  kill -TERM "$runner" 2>/dev/null || true
-}
-trap stop TERM INT
-
-# `wait` returns early when a trapped signal arrives; keep waiting until the runner exits.
-status=0
-while kill -0 "$runner" 2>/dev/null; do
-  wait "$runner" || status=$?
-done
-exit "$status"
+  "$@"

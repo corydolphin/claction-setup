@@ -63,6 +63,19 @@ jobs:
 - If the job is cancelled, the session is parked, not lost: the user's next message resumes it on a
   new run.
 
+## Security model
+
+The session runs as the job: same machine, same user. The action clears the job's tokens
+(`ACTIONS_ID_TOKEN_REQUEST_*`, `ACTIONS_RUNTIME_TOKEN`, `GITHUB_TOKEN`) and replaces its own process
+with the runner, so no process left in the step still carries them. That stops accidental leaks; it
+is not a sandbox. GitHub-hosted runners give jobs passwordless `sudo`, so a session can do anything
+the job could. Treat this workflow like any workflow that runs a teammate's code:
+
+- Give it only the permissions shown above (`id-token: write`, `contents: read`). Don't add
+  repository or environment secrets to this job that you wouldn't hand to the session.
+- Put setup steps that need secrets (private registries, for example) before this action, and
+  prefer short-lived credentials there.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
