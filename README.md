@@ -62,3 +62,7 @@ jobs:
   account; CI tokens are cleared before the session starts.
 - If the job is cancelled, the session is parked, not lost: the user's next message resumes it on a
   new run.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
