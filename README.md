@@ -9,6 +9,11 @@ installs Claude Code, proves which run it is with a GitHub OIDC token to get the
 order, and runs the session on the runner. Your code and conversation go between the runner and
 Anthropic, never through Claction. No secrets are stored in your repository.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/how-it-works-dark.svg">
+  <img alt="How it works: start a session in Claude Code; Claction dispatches claction.yml; your runner starts with your toolchain and caches; Claude edits, tests and pushes a branch." src="assets/how-it-works-light.svg">
+</picture>
+
 ## Usage
 
 Claction's onboarding opens a pull request with this workflow; you can also add it yourself:
