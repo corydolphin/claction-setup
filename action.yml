@@ -1,0 +1,52 @@
+# Claction setup action: run one Claude Code session that Claction dispatched to this workflow.
+#
+# Use it as the last step of the repo's claction.yml, after the repo's own CI setup
+# (toolchains, private packages) so the session starts with those in place (spec §5).
+# The job needs `permissions: id-token: write`: the action trades the run's GitHub OIDC
+# token for the session's work order, so no secret is ever stored in the repo.
+
+name: Claction session
+description: Runs a Claude Code self-hosted session dispatched by Claction, on this runner.
+author: Claction
+
+inputs:
+  order-id:
+    description: The work order ID Claction dispatched (the workflow's `order_id` input).
+    required: true
+  api-url:
+    description: Claction's API.
+    default: https://claction.dev
+  claude-code-version:
+    description: Claude Code version to install (npm @anthropic-ai/claude-code).
+    default: "2.1.332"
+  idle-minutes:
+    description: Release the session after this many minutes without user input; the next message resumes it.
+    default: "15"
+  max-minutes:
+    description: Hard cap on one session's run on this runner. Keep the job's timeout-minutes above it.
+    default: "60"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Claude Code
+      shell: bash
+      env:
+        CLAUDE_CODE_VERSION: ${{ inputs.claude-code-version }}
+      run: |
+        if ! command -v claude >/dev/null || [[ "$(claude --version 2>/dev/null)" != "$CLAUDE_CODE_VERSION"* ]]; then
+          npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+        fi
+        claude --version
+
+    - name: Run the session
+      shell: bash
+      env:
+        CLACTION_ORDER_ID: ${{ inputs.order-id }}
+        CLACTION_API_URL: ${{ inputs.api-url }}
+        CLACTION_IDLE_MIN: ${{ inputs.idle-minutes }}
+        CLACTION_MAX_MIN: ${{ inputs.max-minutes }}
+        # Outside the job script's temp dir, so later steps can save or inspect the workspace.
+        CLACTION_RUNNER_HOME: ${{ runner.temp }}/claction-home
+        CLACTION_BASE_DIR: ${{ runner.temp }}/claction-workspace
+      run: bash "$GITHUB_ACTION_PATH/job.sh"
