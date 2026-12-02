@@ -1,0 +1,315 @@
+#!/usr/bin/env node
+// claction-preview: share a web server running on this runner (spec §4, §5).
+//
+//   claction-preview open <port>   prints an HTTPS URL for localhost:<port>
+//   claction-preview close         ends this session's previews (their URLs stop working)
+//   claction-preview status        lists what's open
+//   claction-preview suspend       detaches this job's tunnel, keeping the URLs (the runner's
+//                                  post-session hook; the URL shows a "paused" page meanwhile)
+//
+// job.sh installs a wrapper on PATH that passes --state <dir>; <dir>/config.json holds the
+// Claction API URL and this job's preview token. On first `open`, Claction creates the job's
+// Cloudflare Tunnel; this starts `cloudflared` with its token and a small proxy on
+// 127.0.0.1:PROXY_PORT. Claction's Worker forwards each viewer request down the tunnel with the
+// port and a per-job secret in headers; the proxy checks both and forwards to localhost:<port>.
+// Plain Node, no dependencies.
+
+import { spawn } from "node:child_process";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer, request as httpRequest } from "node:http";
+import { connect } from "node:net";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const PROXY_PORT = Number(process.env.CLACTION_PREVIEW_PROXY_PORT ?? 47821);
+
+// Pinned cloudflared (GitHub release asset digests).
+const CLOUDFLARED_VERSION = "2026.11.2";
+const CLOUDFLARED_SHA256 = {
+  x64: "56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf",
+  arm64: "04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281",
+};
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const readJson = (path, fallback) => {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return fallback;
+  }
+};
+const writePrivate = (path, data) => writeFileSync(path, data, { mode: 0o600 });
+
+function alive(pidFile) {
+  const pid = Number(readJson(pidFile, null));
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function stop(pidFile) {
+  const pid = Number(readJson(pidFile, null));
+  if (pid) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {}
+  }
+  rmSync(pidFile, { force: true });
+}
+
+function listening(port) {
+  return new Promise((resolve) => {
+    const socket = connect({ host: "localhost", port, autoSelectFamily: true });
+    socket.once("connect", () => (socket.destroy(), resolve(true)));
+    socket.once("error", () => resolve(false));
+  });
+}
+
+function startDetached(command, args, logFile, env = process.env) {
+  const log = openSync(logFile, "a");
+  const child = spawn(command, args, { detached: true, stdio: ["ignore", log, log], env });
+  closeSync(log);
+  child.unref();
+  return child.pid;
+}
+
+// The proxy
+
+/** The port a forwarded request may reach, or null: secret must match, port must be opened. */
+export function authorize(headers, state) {
+  const secret = Buffer.from(String(headers["x-claction-secret"] ?? ""));
+  const expected = Buffer.from(String(state.proxy_secret ?? ""));
+  if (!expected.length || secret.length !== expected.length || !timingSafeEqual(secret, expected)) return null;
+  const port = Number(headers["x-claction-port"]);
+  return Number.isInteger(port) && (state.ports ?? []).includes(port) ? port : null;
+}
+
+/** Request headers for the app: Claction's removed, Host rewritten so dev servers accept it. */
+function upstreamHeaders(headers, port) {
+  const out = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (!name.startsWith("x-claction-")) out[name] = value;
+  }
+  out.host = `localhost:${port}`;
+  return out;
+}
+
+/**
+ * Marks the session busy while someone uses a preview: the runner (--hold-idle-file) doesn't
+ * release a session for idleness while this file changed in the last 180 s.
+ */
+function holdTouch(holdFile) {
+  let last = 0;
+  return () => {
+    const t = Date.now();
+    if (t - last < 30_000) return;
+    last = t;
+    try {
+      const now = new Date(t);
+      if (existsSync(holdFile)) utimesSync(holdFile, now, now);
+      else writeFileSync(holdFile, "");
+    } catch {}
+  };
+}
+
+/** `stateFile` is re-read per request, so ports opened later apply without a restart. */
+export function createProxy(stateFile) {
+  const state = () => readJson(stateFile, {});
+  const busy = holdTouch(join(dirname(stateFile), "hold"));
+  const server = createServer((req, res) => {
+    const port = authorize(req.headers, state());
+    if (!port) {
+      res.writeHead(403, { "content-type": "text/plain" }).end("Forbidden\n");
+      return;
+    }
+    busy();
+    const upstream = httpRequest(
+      { host: "localhost", port, autoSelectFamily: true, method: req.method, path: req.url, headers: upstreamHeaders(req.headers, port) },
+      (up) => {
+        res.writeHead(up.statusCode ?? 502, up.rawHeaders);
+        up.pipe(res);
+      },
+    );
+    upstream.on("error", (err) => {
+      if (res.headersSent) return res.destroy();
+      const message =
+        err.code === "ECONNREFUSED" ? `Nothing is listening on port ${port} on the runner yet.` : `The app on port ${port} failed: ${err.message}`;
+      res.writeHead(502, { "content-type": "text/plain" }).end(`${message}\n`);
+    });
+    req.pipe(upstream);
+  });
+
+  // WebSockets (hot reload): pass the upgrade and then the raw bytes through.
+  server.on("upgrade", (req, socket, head) => {
+    const port = authorize(req.headers, state());
+    if (!port) return socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+    busy();
+    const upstream = connect({ host: "localhost", port, autoSelectFamily: true }, () => {
+      const lines = [`${req.method} ${req.url} HTTP/1.1`];
+      for (const [name, value] of Object.entries(upstreamHeaders(req.headers, port))) {
+        for (const v of [value].flat()) lines.push(`${name}: ${v}`);
+      }
+      upstream.write(`${lines.join("\r\n")}\r\n\r\n`);
+      if (head.length) upstream.write(head);
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+    // Either side hanging up (a closed tab, a restarted dev server) ends the other.
+    upstream.on("error", () => socket.destroy());
+    socket.on("error", () => upstream.destroy());
+    upstream.on("close", () => socket.destroy());
+    socket.on("close", () => upstream.destroy());
+  });
+  return server;
+}
+
+// cloudflared
+
+async function cloudflaredPath(dir) {
+  for (const p of (process.env.PATH ?? "").split(":")) {
+    if (p && existsSync(join(p, "cloudflared"))) return join(p, "cloudflared");
+  }
+  const bin = join(dir, `cloudflared-${CLOUDFLARED_VERSION}`);
+  if (existsSync(bin)) return bin;
+  const expected = CLOUDFLARED_SHA256[process.arch];
+  if (process.platform !== "linux" || !expected) throw new Error(`no cloudflared on PATH, and no pinned build for ${process.platform}/${process.arch}`);
+  const asset = `cloudflared-linux-${process.arch === "x64" ? "amd64" : "arm64"}`;
+  const res = await fetch(`https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/${asset}`);
+  if (!res.ok) throw new Error(`downloading cloudflared: HTTP ${res.status}`);
+  const bytes = Buffer.from(await res.arrayBuffer());
+  const actual = createHash("sha256").update(bytes).digest("hex");
+  if (actual !== expected) throw new Error(`cloudflared checksum mismatch: ${actual}`);
+  writeFileSync(bin, bytes, { mode: 0o755 });
+  chmodSync(bin, 0o755);
+  return bin;
+}
+
+function startCloudflared(dir, bin, token) {
+  const logFile = join(dir, "cloudflared.log");
+  writeFileSync(logFile, "");
+  // The token goes in the environment, not argv, so `ps` doesn't show it.
+  const pid = startDetached(bin, ["tunnel", "--no-autoupdate", "run"], logFile, { ...process.env, TUNNEL_TOKEN: token });
+  writePrivate(join(dir, "cloudflared.pid"), String(pid));
+  return logFile;
+}
+
+/** Run by the proxy process: brings cloudflared back if it dies while this job's tunnel is up. */
+function watchCloudflared(dir) {
+  const timer = setInterval(() => {
+    const tokenFile = join(dir, "cloudflared.token");
+    const binFile = join(dir, "cloudflared.bin");
+    if (!existsSync(tokenFile) || !existsSync(binFile) || alive(join(dir, "cloudflared.pid"))) return;
+    console.error(`[${new Date().toISOString()}] cloudflared exited; restarting it`);
+    startCloudflared(dir, readFileSync(binFile, "utf8"), readFileSync(tokenFile, "utf8"));
+  }, 10_000);
+  timer.unref();
+}
+
+async function ensureCloudflared(dir, token) {
+  const pidFile = join(dir, "cloudflared.pid");
+  const tokenFile = join(dir, "cloudflared.token");
+  if (alive(pidFile) && existsSync(tokenFile) && readFileSync(tokenFile, "utf8") === token) return;
+  rmSync(tokenFile, { force: true }); // So the watchdog doesn't restart the old one meanwhile.
+  stop(pidFile); // A new tunnel (first open, or a new run taking over) needs a fresh process.
+  const bin = await cloudflaredPath(dir);
+  writePrivate(join(dir, "cloudflared.bin"), bin);
+  const logFile = startCloudflared(dir, bin, token);
+  writePrivate(tokenFile, token);
+  for (let i = 0; i < 60; i++) {
+    if (readFileSync(logFile, "utf8").includes("Registered tunnel connection")) return;
+    if (!alive(pidFile)) break;
+    await sleep(500);
+  }
+  throw new Error(`cloudflared didn't connect; see ${logFile}`);
+}
+
+async function ensureProxy(dir) {
+  const pidFile = join(dir, "proxy.pid");
+  if (alive(pidFile) && (await listening(PROXY_PORT))) return;
+  const pid = startDetached(process.execPath, [fileURLToPath(import.meta.url), "--state", dir, "proxy"], join(dir, "proxy.log"));
+  writePrivate(pidFile, String(pid));
+  for (let i = 0; i < 40; i++) {
+    if (await listening(PROXY_PORT)) return;
+    await sleep(100);
+  }
+  throw new Error(`the preview proxy didn't start; see ${join(dir, "proxy.log")}`);
+}
+
+// Commands
+
+async function api(dir, method, body, query = "") {
+  const { api_url, token } = readJson(join(dir, "config.json"), {});
+  if (!api_url || !token) throw new Error("this job has no preview token (Claction didn't hand one out)");
+  const res = await fetch(`${api_url}/runner/preview${query}`, {
+    method,
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    ...(body && { body: JSON.stringify(body) }),
+    signal: AbortSignal.timeout(60_000),
+  });
+  const data = res.status === 204 ? {} : await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error ?? `Claction answered HTTP ${res.status}`);
+  return data;
+}
+
+async function openPreview(dir, port) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("usage: claction-preview open <port>");
+  const result = await api(dir, "POST", { port, proxy_port: PROXY_PORT });
+  const state = { preview_id: result.preview_id, ports: result.ports, proxy_secret: result.proxy_secret, urls: { ...readJson(join(dir, "state.json"), {}).urls, [port]: result.url } };
+  writePrivate(join(dir, "state.json"), JSON.stringify(state));
+  await ensureProxy(dir);
+  await ensureCloudflared(dir, result.tunnel_token);
+  console.log(result.url);
+  if (!(await listening(port))) console.error(`note: nothing is listening on port ${port} yet; the URL works once it is.`);
+  console.error("Anyone who can read this repository on GitHub can open it after signing in with GitHub.");
+}
+
+async function main(argv) {
+  let dir = process.env.CLACTION_PREVIEW_STATE;
+  const args = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--state") dir = argv[++i];
+    else args.push(argv[i]);
+  }
+  if (!dir) throw new Error("no state directory (--state or CLACTION_PREVIEW_STATE)");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const [command, arg] = args;
+
+  if (command === "proxy") {
+    createProxy(join(dir, "state.json")).listen(PROXY_PORT, "127.0.0.1");
+    watchCloudflared(dir);
+  } else if (command === "open") {
+    await openPreview(dir, Number(arg));
+  } else if (command === "close" || command === "suspend") {
+    // Stop the watchdog's source of truth first, so it can't restart cloudflared.
+    rmSync(join(dir, "cloudflared.token"), { force: true });
+    stop(join(dir, "proxy.pid"));
+    stop(join(dir, "cloudflared.pid"));
+    if (command === "close") {
+      await api(dir, "DELETE");
+      rmSync(join(dir, "state.json"), { force: true });
+      console.log("Previews closed.");
+    } else if (existsSync(join(dir, "state.json"))) {
+      await api(dir, "DELETE", undefined, "?keep=1");
+      console.log("Previews paused; their URLs come back when this session opens them on a new runner.");
+    }
+  } else if (command === "status") {
+    const { urls = {} } = readJson(join(dir, "state.json"), {});
+    const lines = Object.entries(urls).map(([port, url]) => `${port}\t${url}`);
+    console.log(lines.length ? lines.join("\n") : "No previews open. Run: claction-preview open <port>");
+  } else {
+    console.error("usage: claction-preview open <port> | close | status | suspend");
+    process.exitCode = 2;
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  main(process.argv.slice(2)).catch((err) => {
+    console.error(`claction-preview: ${err.message}`);
+    process.exit(1);
+  });
+}

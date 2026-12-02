@@ -37,7 +37,7 @@ permissions:
 jobs:
   session:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 80
     steps:
       # Your usual CI setup (toolchains, dependencies, private packages) goes here.
       - uses: actions/checkout@v4
@@ -58,15 +58,32 @@ jobs:
 | `claude-code-version` | pinned | Claude Code version to install from npm. |
 | `idle-minutes` | `15` | Release the session after this long without user input; the next message resumes it. |
 | `max-minutes` | `60` | Hard cap on one session's run on this runner. Keep `timeout-minutes` above it. |
+| `job-timeout-minutes` | `80` | The job's `timeout-minutes`: the session is paused cleanly 6 minutes before it. Keep them equal. |
+| `startup-minutes` | `5` | Release a session that gets no message this soon after starting (opening a paused session wakes it). |
+| `share-checkout` | `true` | The session works in the job's checkout, with whatever earlier steps installed there (`node_modules`, virtualenvs, builds). `false`: a fresh clone. |
 
 ## Notes
 
 - The job needs `permissions: id-token: write`. The work order is handed out once, only to the run
   Claction dispatched, and never appears in workflow inputs or logs.
 - Claude's git access goes through Anthropic-managed git, using the session creator's GitHub
-  account; CI tokens are cleared before the session starts.
+  account; commits are authored as Claude and signed by Anthropic. CI tokens are cleared before
+  the session starts, and a job token left in the checkout's git config is removed.
+- The session works in the job's checkout (`share-checkout`): the runner fetches the session's
+  branch into it, so dependencies installed by earlier steps are already there.
+- Runners are released when the user goes idle, so Claude is told to commit and push its branch
+  at the end of every turn; unpushed work doesn't survive a release.
 - If the job is cancelled, the session is parked, not lost: the user's next message resumes it on a
   new run.
+
+## Previews
+
+When Claude starts a web app in the session (a dev server, Storybook, docs), it can run
+`claction-preview open <port>` to get an HTTPS link for you. Anyone who can read the repository on
+GitHub can open it after signing in with GitHub. The link goes through a Cloudflare Tunnel that
+Claction creates for this job and deletes when the job ends; on the runner, a small proxy accepts
+only requests Claction signed for this job, for ports Claude opened. Nothing is exposed until
+Claude opens a port.
 
 ## Security model
 

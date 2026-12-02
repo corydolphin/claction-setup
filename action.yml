@@ -25,6 +25,21 @@ inputs:
   max-minutes:
     description: Hard cap on one session's run on this runner. Keep the job's timeout-minutes above it.
     default: "60"
+  job-timeout-minutes:
+    description: >-
+      The job's timeout-minutes (GitHub doesn't tell the job). The session is paused cleanly six
+      minutes before it, so a long turn never gets killed mid-way. Empty: no such pause.
+    default: "80"
+  startup-minutes:
+    description: >-
+      Release a session that gets no message within this many minutes of starting (opening a paused
+      session in Claude wakes it; this stops a runner waiting on someone who's only looking).
+    default: "5"
+  share-checkout:
+    description: >-
+      Let the session work in this job's checkout of the repository (with whatever the steps before
+      this one installed or built there) instead of a fresh clone. "false" for a fresh clone.
+    default: "true"
 
 runs:
   using: composite
@@ -46,6 +61,9 @@ runs:
         CLACTION_API_URL: ${{ inputs.api-url }}
         CLACTION_IDLE_MIN: ${{ inputs.idle-minutes }}
         CLACTION_MAX_MIN: ${{ inputs.max-minutes }}
+        CLACTION_JOB_TIMEOUT_MIN: ${{ inputs.job-timeout-minutes }}
+        CLACTION_STARTUP_MIN: ${{ inputs.startup-minutes }}
+        CLACTION_SHARE_CHECKOUT: ${{ inputs.share-checkout }}
         # Outside the job script's temp dir, so later steps can save or inspect the workspace.
         CLACTION_RUNNER_HOME: ${{ runner.temp }}/claction-home
         CLACTION_BASE_DIR: ${{ runner.temp }}/claction-workspace
