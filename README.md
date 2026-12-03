@@ -64,7 +64,8 @@ jobs:
 | `claude-code-version` | pinned | Claude Code version to install from npm. |
 | `idle-minutes` | `15` | Release the session after this long without user input; the next message resumes it. |
 | `max-minutes` | `60` | Hard cap on one session's run on this runner. Keep `timeout-minutes` above it. |
-| `job-timeout-minutes` | `80` | The job's `timeout-minutes`: the session is paused cleanly 6 minutes before it. Keep them equal. |
+| `keep-awake-max-minutes` | `60` | The longest a session may ask to stay on its runner while you're quiet: Claude runs `claction-keep-awake <minutes>` when you ask it to keep the session. Never past `max-minutes`. `0` turns it off. See [keeping a session awake](../../docs/how-this-works.md#when-a-session-pauses-and-keeping-it-awake). |
+| `job-timeout-minutes` | `80` | The job's `timeout-minutes`: the session is paused cleanly 10 minutes before it, so the snapshot has time to save. Keep them equal. |
 | `startup-minutes` | `5` | Release a session that gets no message this soon after starting (opening a paused session wakes it). |
 | `share-checkout` | `true` | The session works in the job's checkout, with whatever earlier steps installed there (`node_modules`, virtualenvs, builds). `false`: a fresh clone (and no snapshots). |
 | `storage` | `actions-cache` | Where the session's workspace is saved between runs: `actions-cache` (also covers Depot), `runs-on` (Magic Cache), `blacksmith` (sticky disk per session), `folder`, or `off`. See [Session snapshots](#session-snapshots). |
@@ -146,10 +147,15 @@ repositories that use LFS. With snapshots on, the runner withholds its built-in 
 
 When Claude starts a web app in the session (a dev server, Storybook, docs), it can run
 `claction-preview open <port>` to get an HTTPS link for you. Anyone who can read the repository on
-GitHub can open it after signing in with GitHub. The link goes through a Cloudflare Tunnel that
-Claction creates for this job and deletes when the job ends; on the runner, a small proxy accepts
-only requests Claction signed for this job, for ports Claude opened. Nothing is exposed until
-Claude opens a port.
+GitHub can open it after signing in with GitHub (on a public repository, anyone with write access).
+The link goes through a Cloudflare Tunnel that Claction creates for this job and deletes when the job
+ends; on the runner, a small proxy accepts only requests Claction signed for this job, for ports
+Claude opened. Nothing is exposed until Claude opens a port.
+
+If someone opens the link and it doesn't work (the app stopped, it returned a server error, or
+Claction turned them away because they can't access the repository), Claude hears about it:
+it runs `claction-preview watch` in the background, which ends with what happened, and Claude tells
+you and restarts the app. Only the path is recorded, never the query string.
 
 ## Security model
 

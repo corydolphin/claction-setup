@@ -6,6 +6,9 @@
 //   claction-preview status        lists what's open
 //   claction-preview suspend       detaches this job's tunnel, keeping the URLs (the runner's
 //                                  post-session hook; the URL shows a "paused" page meanwhile)
+//   claction-preview watch         waits until a viewer's request fails (the app isn't answering,
+//                                  or Claction refused them), prints it and exits; --follow keeps
+//                                  going. Claude runs it as a background task, so it hears of it.
 //
 // job.sh installs a wrapper on PATH that passes --state <dir>; <dir>/config.json holds the
 // Claction API URL and this job's preview token. On first `open`, Claction creates the job's
@@ -16,7 +19,20 @@
 
 import { spawn } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { connect } from "node:net";
 import { dirname, join } from "node:path";
@@ -89,6 +105,55 @@ export function authorize(headers, state) {
   return Number.isInteger(port) && (state.ports ?? []).includes(port) ? port : null;
 }
 
+/** Whether a request carries this job's proxy secret (the Worker's), whatever its port. */
+function fromWorker(headers, state) {
+  const secret = Buffer.from(String(headers["x-claction-secret"] ?? ""));
+  const expected = Buffer.from(String(state.proxy_secret ?? ""));
+  return expected.length > 0 && secret.length === expected.length && timingSafeEqual(secret, expected);
+}
+
+// Events: what went wrong for viewers, for `claction-preview watch` (and so for Claude).
+
+const EVENTS_MAX_BYTES = 256 * 1024;
+/** The same failure on the same port is recorded once a minute, not once per request. */
+const EVENT_REPEAT_MS = 60_000;
+
+/** Appends one event (a JSON line) to <dir>/events.log; keeps the file small. */
+export function recordEvent(dir, event, now = Date.now()) {
+  const file = join(dir, "events.log");
+  try {
+    if (existsSync(file) && statSync(file).size > EVENTS_MAX_BYTES) writeFileSync(file, "", { mode: 0o600 });
+    appendFileSync(file, `${JSON.stringify({ at: new Date(now).toISOString(), ...event })}\n`, { mode: 0o600 });
+  } catch {}
+}
+
+function eventRecorder(dir) {
+  const last = new Map();
+  return (event) => {
+    const key = `${event.kind}:${event.port ?? ""}:${event.login ?? ""}`;
+    const t = Date.now();
+    if (t - (last.get(key) ?? 0) < EVENT_REPEAT_MS) return;
+    last.set(key, t);
+    recordEvent(dir, event, t);
+  };
+}
+
+/** One event as a sentence for Claude, with what to do about it. */
+export function describeEvent(e) {
+  const when = String(e.at ?? "").slice(11, 19);
+  const port = e.port ? ` on port ${e.port}` : "";
+  if (e.kind === "app_unreachable") {
+    return `[${when} UTC] A viewer opened the preview${port} (${e.method ?? "GET"} ${e.path ?? "/"}), but nothing answered: ${e.error}. Start the app again (or tell the user why it's down).`;
+  }
+  if (e.kind === "app_error") {
+    return `[${when} UTC] A viewer's ${e.method ?? "GET"} ${e.path ?? "/"}${port} got HTTP ${e.status} from the app. Check its logs.`;
+  }
+  if (e.kind === "viewer_refused") {
+    return `[${when} UTC] GitHub user @${e.login} tried to open the preview${port} and was refused: ${e.reason}. Tell the user, who can give them access to the repository on GitHub if they should see it.`;
+  }
+  return `[${when} UTC] Preview event: ${JSON.stringify(e)}`;
+}
+
 /** Request headers for the app: Claction's removed, Host rewritten so dev servers accept it. */
 function upstreamHeaders(headers, port) {
   const out = {};
@@ -117,11 +182,36 @@ function holdTouch(holdFile) {
   };
 }
 
+/** A request's path without its query (which can carry tokens), for events. */
+const pathOnly = (url) => String(url ?? "/").split("?")[0].slice(0, 200);
+
 /** `stateFile` is re-read per request, so ports opened later apply without a restart. */
 export function createProxy(stateFile) {
   const state = () => readJson(stateFile, {});
   const busy = holdTouch(join(dirname(stateFile), "hold"));
+  const record = eventRecorder(dirname(stateFile));
   const server = createServer((req, res) => {
+    // Claction's Worker telling the session something about its preview (a viewer it refused).
+    if (req.url === "/__claction/event" && req.method === "POST") {
+      if (!fromWorker(req.headers, state())) return void res.writeHead(403, { "content-type": "text/plain" }).end("Forbidden\n");
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (c) => {
+        body += c;
+        if (body.length > 4096) req.destroy();
+      });
+      req.on("end", () => {
+        let e = null;
+        try {
+          e = JSON.parse(body);
+        } catch {}
+        if (e && e.kind === "viewer_refused" && typeof e.login === "string") {
+          record({ kind: "viewer_refused", login: e.login.slice(0, 64), port: Number(e.port) || undefined, reason: String(e.reason ?? "no access").slice(0, 200) });
+        }
+        res.writeHead(204).end();
+      });
+      return;
+    }
     const port = authorize(req.headers, state());
     if (!port) {
       res.writeHead(403, { "content-type": "text/plain" }).end("Forbidden\n");
@@ -131,15 +221,17 @@ export function createProxy(stateFile) {
     const upstream = httpRequest(
       { host: "localhost", port, autoSelectFamily: true, method: req.method, path: req.url, headers: upstreamHeaders(req.headers, port) },
       (up) => {
+        if ((up.statusCode ?? 0) >= 500) record({ kind: "app_error", port, method: req.method, path: pathOnly(req.url), status: up.statusCode });
         res.writeHead(up.statusCode ?? 502, up.rawHeaders);
         up.pipe(res);
       },
     );
     upstream.on("error", (err) => {
-      if (res.headersSent) return res.destroy();
       const message =
         err.code === "ECONNREFUSED" ? `Nothing is listening on port ${port} on the runner yet.` : `The app on port ${port} failed: ${err.message}`;
-      res.writeHead(502, { "content-type": "text/plain" }).end(`${message}\n`);
+      record({ kind: "app_unreachable", port, method: req.method, path: pathOnly(req.url), error: message.replace(/\.$/, "") });
+      if (res.headersSent) return res.destroy();
+      res.writeHead(502, { "content-type": "text/plain" }).end(`${message} Claude has been told.\n`);
     });
     req.pipe(upstream);
   });
@@ -268,6 +360,42 @@ async function openPreview(dir, port) {
   console.error("Anyone who can read this repository on GitHub can open it after signing in with GitHub.");
 }
 
+/**
+ * Waits for new events (from now on) and prints them; without `follow`, exits after the first batch,
+ * so a background task that runs it ends, and Claude is told, when a viewer hits a problem.
+ */
+export async function watch(dir, { follow = false, pollMs = 1000, out = (line) => console.log(line) } = {}) {
+  const file = join(dir, "events.log");
+  let offset = existsSync(file) ? statSync(file).size : 0;
+  let partial = "";
+  for (;;) {
+    await sleep(pollMs);
+    if (!existsSync(file)) continue;
+    const size = statSync(file).size;
+    if (size < offset) offset = 0; // Trimmed: start over.
+    if (size === offset) continue;
+    const fd = openSync(file, "r");
+    const buf = Buffer.alloc(size - offset);
+    readSync(fd, buf, 0, buf.length, offset);
+    closeSync(fd);
+    offset = size;
+    const text = partial + buf.toString("utf8");
+    const lines = text.split("\n");
+    partial = lines.pop() ?? "";
+    let printed = 0;
+    for (const line of lines) {
+      try {
+        out(describeEvent(JSON.parse(line)));
+        printed++;
+      } catch {}
+    }
+    if (printed && !follow) {
+      out("Run `claction-preview watch` again (in the background) to hear about the next one.");
+      return;
+    }
+  }
+}
+
 async function main(argv) {
   let dir = process.env.CLACTION_PREVIEW_STATE;
   const args = [];
@@ -297,12 +425,14 @@ async function main(argv) {
       await api(dir, "DELETE", undefined, "?keep=1");
       console.log("Previews paused; their URLs come back when this session opens them on a new runner.");
     }
+  } else if (command === "watch") {
+    await watch(dir, { follow: args.includes("--follow") });
   } else if (command === "status") {
     const { urls = {} } = readJson(join(dir, "state.json"), {});
     const lines = Object.entries(urls).map(([port, url]) => `${port}\t${url}`);
     console.log(lines.length ? lines.join("\n") : "No previews open. Run: claction-preview open <port>");
   } else {
-    console.error("usage: claction-preview open <port> | close | status | suspend");
+    console.error("usage: claction-preview open <port> | close | status | suspend | watch [--follow]");
     process.exitCode = 2;
   }
 }

@@ -23,7 +23,8 @@
 # Optional: CLACTION_OIDC_AUDIENCE (claction), CLACTION_RUNNER_HOME, CLACTION_BASE_DIR,
 #           CLACTION_IDLE_MIN (2), CLACTION_MAX_MIN (10), CLACTION_DEFER_SHUTDOWN_MIN (0.05),
 #           CLACTION_JOB_TIMEOUT_MIN (the job's timeout-minutes; none: no retire time),
-#           CLACTION_STARTUP_MIN (5), CLAUDE_BIN (claude)
+#           CLACTION_STARTUP_MIN (5), CLACTION_KEEP_MAX_MIN (60; 0 turns claction-keep-awake
+#           off), CLAUDE_BIN (claude)
 # Extra arguments are passed to `claude self-hosted-runner`.
 #
 # Phases (CLACTION_PHASE): the action runs `claim` and `run` as separate steps, so that steps
@@ -297,6 +298,11 @@ open it after signing in with GitHub. The app can listen on localhost; requests 
 `claction-preview status` lists open previews; `claction-preview close` ends them for good.
 A preview belongs to this session: if the session pauses and later resumes on a new runner, the
 URL stays the same (it shows a "paused" page meanwhile) once you start the app and reopen the port.
+
+After opening a preview, run `claction-preview watch` as a background task. It exits, telling
+you what happened, when a viewer could not use the preview: the app was not answering, it
+returned a server error, or Claction refused someone without access to the repository. When it
+does, fix what you can (start the app again), tell the user, and start the watch again.
 NOTE
 )
   if [[ -n "$earlier_previews" ]]; then
@@ -312,9 +318,6 @@ NOTE
   # "paused" page linking to the session) instead of waiting for the cron sweeper.
   printf '#!/usr/bin/env bash\n%q suspend || true\n' "$preview_dir/bin/claction-preview" > "$hooks_dir/post-session"
   chmod 755 "$hooks_dir/post-session"
-  # The preview proxy touches this file while someone is using a preview, so the session isn't
-  # released for idleness under them.
-  runner_extra+=(--hold-idle-file "$preview_dir/hold")
 fi
 unset preview_token earlier_previews
 # Hooks (the post-session preview hook, the snapshot command hook), if any were written.
@@ -322,7 +325,7 @@ if [[ -n "$(ls -A "$hooks_dir" 2>/dev/null)" ]]; then runner_extra+=(--hooks-dir
 
 # Pause the session cleanly before GitHub kills the job at its timeout-minutes: a killed runner
 # skips the post-session hook and its session is re-queued as lost. The runner's worker process
-# started with the job, so its age is how long the job has run. 6 minutes covers a turn ending,
+# started with the job, so its age is how long the job has run. 10 minutes covers a turn ending,
 # the hook (60 s), the release-time push (30 s) and a poll.
 if [[ "${CLACTION_JOB_TIMEOUT_MIN:-}" =~ ^[0-9]+$ ]]; then
   job_age=$(ps -o etimes= -p "$PPID" 2>/dev/null | tr -d ' ' || true)
@@ -334,9 +337,71 @@ if [[ "${CLACTION_JOB_TIMEOUT_MIN:-}" =~ ^[0-9]+$ ]]; then
   log "pausing the session by $(date -u -d "@$retire_at" +%H:%M:%SZ 2>/dev/null || echo "$retire_at"), before the job's ${CLACTION_JOB_TIMEOUT_MIN}-minute timeout"
 fi
 
+# The hold file: the runner doesn't release an idle session while it changed in the last 180 s.
+# The preview proxy touches it while someone is using a preview, and the keeper below while
+# Claude asked to stay (claction-keep-awake).
+hold_file="${preview_dir:+$preview_dir/hold}"
+hold_file="${hold_file:-$work/hold}"
+hold_on=false
+[[ -n "${preview_dir:-}" ]] && hold_on=true
+
+# Keep awake (keep-awake.sh): `claction-keep-awake <minutes>`, on PATH for the session, keeps it
+# on this runner that long even if the user goes quiet, up to CLACTION_KEEP_MAX_MIN (0: off).
+keep_max="${CLACTION_KEEP_MAX_MIN:-60}"
+[[ "$keep_max" =~ ^[0-9]+$ ]] || { log "keep-awake-max-minutes must be a whole number of minutes (got '$keep_max')"; exit 1; }
+keep_file=""
+if (( keep_max > 0 )); then
+  hold_on=true
+  keep_file="$work/keep-until"
+  rm -f "$keep_file"
+  # When this runner stops whatever the hold file says: the session cap, or the pause before
+  # the job's timeout, whichever comes first.
+  ends_at="${retire_at:-}"
+  if [[ "${CLACTION_MAX_MIN:-10}" =~ ^[0-9]+$ ]]; then
+    cap_at=$(( $(date +%s) + ${CLACTION_MAX_MIN:-10} * 60 ))
+    if [[ -z "$ends_at" ]] || (( cap_at < ends_at )); then ends_at="$cap_at"; fi
+  fi
+  keep_bin="$work/bin"
+  mkdir -p "$keep_bin"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'export CLACTION_KEEP_FILE=%q CLACTION_HOLD_FILE=%q CLACTION_KEEP_MAX_MIN=%q CLACTION_IDLE_MIN=%q CLACTION_RUNNER_ENDS_AT=%q\n' \
+      "$keep_file" "$hold_file" "$keep_max" "${CLACTION_IDLE_MIN:-2}" "$ends_at"
+    printf 'exec bash %q "$@"\n' "$action_dir/keep-awake.sh"
+  } > "$keep_bin/claction-keep-awake"
+  chmod 755 "$keep_bin/claction-keep-awake"
+  export PATH="$keep_bin:$PATH"
+  note=$(cat <<NOTE
+## Staying on the runner (Claction keep-awake)
+
+After ${CLACTION_IDLE_MIN:-2} minutes without a message from the user, this session is released
+from its runner, and their next message resumes it on a new one. Background tasks you started
+with the Bash tool hold it while they run; other processes (nohup, a dev server started inside
+a command) do not, and stop when it is released.
+
+If the user wants the session to stay longer (they will be back later, a long job must keep
+running, someone is about to look at a preview), run \`claction-keep-awake <minutes>\`, up to
+$keep_max minutes from now. \`claction-keep-awake\` says what is in force; \`claction-keep-awake off\`
+undoes it. Only do this when the user asks or clearly needs it: a kept runner costs them
+GitHub Actions minutes.
+NOTE
+  )
+  add_note "$note"
+  unset note
+fi
+if [[ "$hold_on" == true ]]; then runner_extra+=(--hold-idle-file "$hold_file"); fi
+
 log "starting runner (HOME=$HOME)"
 # The save step only saves for a job that got this far: the session was claimed and is about to start here.
 : > "$work/started"
+# The keeper runs beside the runner and stops when it does. This script's PID is the runner's
+# after the exec. env -i: nothing of the job's environment rides along in a long-lived process.
+if [[ -n "$keep_file" ]]; then
+  env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" CLACTION_KEEP_FILE="$keep_file" CLACTION_HOLD_FILE="$hold_file" \
+    ${CLACTION_KEEP_POLL_SEC:+CLACTION_KEEP_POLL_SEC="$CLACTION_KEEP_POLL_SEC"} \
+    "$BASH" "$action_dir/keep-awake.sh" keeper "$$" </dev/null >/dev/null 2>&1 &
+  disown
+fi
 exec "${CLAUDE_BIN:-claude}" self-hosted-runner \
   --environment-secret-file "$work/work-order" \
   --capacity 1 \

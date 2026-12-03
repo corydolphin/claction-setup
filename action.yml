@@ -25,6 +25,12 @@ inputs:
   max-minutes:
     description: Hard cap on one session's run on this runner. Keep the job's timeout-minutes above it.
     default: "60"
+  keep-awake-max-minutes:
+    description: >-
+      The longest a session may ask to stay on its runner while the user is quiet: Claude runs
+      `claction-keep-awake <minutes>` in the session when the user wants it kept (they will be back
+      later, a long job is running). It never goes past max-minutes. "0" turns the command off.
+    default: "60"
   job-timeout-minutes:
     description: >-
       The job's timeout-minutes (GitHub doesn't tell the job). The session is paused cleanly ten
@@ -127,6 +133,7 @@ runs:
         CLACTION_API_URL: ${{ inputs.api-url }}
         CLACTION_IDLE_MIN: ${{ inputs.idle-minutes }}
         CLACTION_MAX_MIN: ${{ inputs.max-minutes }}
+        CLACTION_KEEP_MAX_MIN: ${{ inputs.keep-awake-max-minutes }}
         CLACTION_JOB_TIMEOUT_MIN: ${{ inputs.job-timeout-minutes }}
         CLACTION_STARTUP_MIN: ${{ inputs.startup-minutes }}
         CLACTION_SHARE_CHECKOUT: ${{ inputs.share-checkout }}
