@@ -5,7 +5,7 @@
 # It saves only when ALL of these hold; each skip says why in the job log:
 #   - this job started the session (job.sh left the `started` mark just before the runner), so a
 #     job that failed before that never overwrites a good snapshot with an empty checkout;
-#   - the session has a pinned commit and the checkout was verified to be on it;
+#   - the session has a base commit and the checkout was verified to be on it;
 #   - the earlier snapshot, if there was one, came back (restore-result `restored`) or there was
 #     none (`none`). A snapshot that was refused or failed to restore is left alone: saving now
 #     would replace it with a workspace that lacks what it held.
@@ -26,7 +26,7 @@ set -a # snapshot.sh reads these from its environment
 source "$state/state.env"
 set +a
 [[ -n "${CLACTION_SNAPSHOT_DIR:-}" ]] || skip "snapshots are off for this session"
-[[ -n "${CLACTION_BASE_SHA:-}" ]] || skip "the session has no pinned commit, or the checkout is not on it"
+[[ -n "${CLACTION_BASE_SHA:-}" ]] || skip "the session has no base commit, or the checkout is not on it"
 
 restore=$(cat "$state/restore-result" 2>/dev/null || echo unknown)
 case "$restore" in

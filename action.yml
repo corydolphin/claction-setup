@@ -13,9 +13,11 @@ inputs:
   order-id:
     description: The work order ID Claction dispatched (the workflow's `order_id` input).
     required: true
-  api-url:
-    description: Claction's API.
-    default: https://claction.dev
+  claction-origin:
+    description: >-
+      The Claction that dispatched this run: where the job proves itself and gets its session.
+      Pass the workflow's `claction_origin` input, which Claction sends with every dispatch.
+    required: true
   claude-code-version:
     description: Claude Code version to install (npm @anthropic-ai/claude-code).
     default: "2.1.332"
@@ -31,6 +33,12 @@ inputs:
       `claction-keep-awake <minutes>` in the session when the user wants it kept (they will be back
       later, a long job is running). It never goes past max-minutes. "0" turns the command off.
     default: "60"
+  session-control:
+    description: >-
+      Give Claude `claction-session`: see its runner's clock and what is saved (`status`), pause the
+      session now (`end`), restart it on a fresh runner (`restart`), and add files git ignores to
+      its own snapshot (`include`; your snapshot-exclude always wins). "false" turns the command off.
+    default: "true"
   job-timeout-minutes:
     description: >-
       The job's timeout-minutes (GitHub doesn't tell the job). The session is paused cleanly ten
@@ -99,7 +107,7 @@ runs:
         CLACTION_PHASE: claim
         CLACTION_STATE_DIR: ${{ runner.temp }}/claction-state
         CLACTION_ORDER_ID: ${{ inputs.order-id }}
-        CLACTION_API_URL: ${{ inputs.api-url }}
+        CLACTION_ORIGIN: ${{ inputs.claction-origin }}
         CLACTION_STORAGE: ${{ inputs.storage }}
         CLACTION_SNAPSHOT_FOLDER: ${{ inputs.snapshot-folder }}
       run: bash "$GITHUB_ACTION_PATH/job.sh"
@@ -130,10 +138,11 @@ runs:
       env:
         CLACTION_PHASE: run
         CLACTION_STATE_DIR: ${{ runner.temp }}/claction-state
-        CLACTION_API_URL: ${{ inputs.api-url }}
+        CLACTION_ORIGIN: ${{ inputs.claction-origin }}
         CLACTION_IDLE_MIN: ${{ inputs.idle-minutes }}
         CLACTION_MAX_MIN: ${{ inputs.max-minutes }}
         CLACTION_KEEP_MAX_MIN: ${{ inputs.keep-awake-max-minutes }}
+        CLACTION_SESSION_CONTROL: ${{ inputs.session-control }}
         CLACTION_JOB_TIMEOUT_MIN: ${{ inputs.job-timeout-minutes }}
         CLACTION_STARTUP_MIN: ${{ inputs.startup-minutes }}
         CLACTION_SHARE_CHECKOUT: ${{ inputs.share-checkout }}

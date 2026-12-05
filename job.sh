@@ -18,21 +18,24 @@
 # its session server-side, so the user's next message resumes it. (A plain drain would
 # re-queue it as if the runner had crashed, and another runner would pick it up.)
 #
-# Required: CLACTION_ORDER_ID, CLACTION_API_URL,
+# Required: CLACTION_ORDER_ID, CLACTION_ORIGIN,
 #           ACTIONS_ID_TOKEN_REQUEST_URL, ACTIONS_ID_TOKEN_REQUEST_TOKEN
 # Optional: CLACTION_OIDC_AUDIENCE (claction), CLACTION_RUNNER_HOME, CLACTION_BASE_DIR,
 #           CLACTION_IDLE_MIN (2), CLACTION_MAX_MIN (10), CLACTION_DEFER_SHUTDOWN_MIN (0.05),
 #           CLACTION_JOB_TIMEOUT_MIN (the job's timeout-minutes; none: no retire time),
 #           CLACTION_STARTUP_MIN (5), CLACTION_KEEP_MAX_MIN (60; 0 turns claction-keep-awake
-#           off), CLAUDE_BIN (claude)
+#           off), CLACTION_SESSION_CONTROL (true; false turns claction-session off),
+#           CLACTION_SESSION_DELAY_SEC (15), CLACTION_ORDER_WAIT_MIN (15: how long the run phase
+#           waits for a work order), CLAUDE_BIN (claude)
 # Extra arguments are passed to `claude self-hosted-runner`.
 #
 # Phases (CLACTION_PHASE): the action runs `claim` and `run` as separate steps, so that steps
 # which need to know the session (restoring its snapshot from the cache) can run between them;
 # unset, one process does both (e2e, and anyone running the script directly).
-#   claim  trade the OIDC token for the work order; leave it and the session's details in
+#   claim  ask Claction, with the run's OIDC token, which session this is; leave its details in
 #          CLACTION_STATE_DIR; report the session to the action ($GITHUB_OUTPUT)
-#   run    read them back and run the runner (never returns)
+#   run    read them back, prepare the machine, fetch the work order (waiting for the next one
+#          if the last ran out during setup) and run the runner (never returns)
 #
 # Session snapshots (snapshot.sh): CLACTION_STORAGE (off by default here; the action sets it),
 # CLACTION_SNAPSHOT_FOLDER (storage "folder"), CLACTION_SNAPSHOT_DIR (the folder the snapshot
@@ -42,7 +45,7 @@ set -euo pipefail
 
 phase="${CLACTION_PHASE:-all}"
 case "$phase" in claim | run | all) ;; *) echo "[claction] unknown CLACTION_PHASE $phase" >&2; exit 2 ;; esac
-: "${CLACTION_API_URL:?CLACTION_API_URL is required}"
+: "${CLACTION_ORIGIN:?CLACTION_ORIGIN is required}"
 
 log() { echo "[claction] $*" >&2; }
 mask() { if [[ -n "${GITHUB_ACTIONS:-}" ]]; then echo "::add-mask::$1"; fi; }
@@ -74,47 +77,40 @@ claim_phase() {
 
   log "requesting OIDC token"
   local oidc
-  oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-    "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${CLACTION_OIDC_AUDIENCE:-claction}" | jq -r .value)
-  [[ -n "$oidc" && "$oidc" != null ]] || { log "no OIDC token in response"; exit 1; }
+  oidc=$(oidc_token "$ACTIONS_ID_TOKEN_REQUEST_URL" "$ACTIONS_ID_TOKEN_REQUEST_TOKEN")
   mask "$oidc"
 
   # The published action carries a VERSION file (scripts/publish-action.sh); a copy in a repo doesn't.
   local setup_version
   setup_version=$(head -c 40 "$action_dir/VERSION" 2>/dev/null | tr -cd 'A-Za-z0-9._+-' || true)
 
-  log "claiming work order $CLACTION_ORDER_ID"
+  # Which session this run is for. The work order itself is fetched later, just before the runner
+  # starts (fetch_work_order): it is only good for a couple of minutes, and the steps between
+  # here and there (restoring the snapshot) can take longer than that.
+  log "asking which session order $CLACTION_ORDER_ID is for"
   local response
-  response=$(curl -sS --fail-with-body -X POST "$CLACTION_API_URL/runner/work-order" \
+  response=$(curl -sS --fail-with-body -X POST "$CLACTION_ORIGIN/runner/work-order" \
     -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" \
-    -d "$(jq -nc --arg o "$CLACTION_ORDER_ID" --arg v "${setup_version:-dev}" '{order_id: $o, setup_version: $v}')") || { log "claim refused: $response"; exit 1; }
-  local work_order
-  work_order=$(jq -r .work_order_jwt <<<"$response")
-  mask "$work_order"
-  printf '%s' "$work_order" > "$work/work-order"
-  # Everything else in the reply (preview token, earlier previews, the session): the run phase's.
+    -d "$(jq -nc --arg o "$CLACTION_ORDER_ID" --arg v "${setup_version:-dev}" '{order_id: $o, setup_version: $v, phase: "session"}')") || { log "claim refused: $response"; exit 1; }
+  # The reply (preview token, earlier previews, the session): the run phase's.
   # The preview token is readable by the session on purpose (it lets it open previews for this job only).
-  jq 'del(.work_order_jwt)' <<<"$response" > "$work/claim.json"
+  printf '%s' "$response" > "$work/claim.json"
   local preview_token
   preview_token=$(jq -r '.preview_token // empty' <<<"$response")
   [[ -n "$preview_token" ]] && mask "$preview_token"
 
   # The session: where its saved workspace belongs (spec §5, "Session branch"). base_sha is the
-  # commit every run of it starts from; without one (pinning off, or an older Claction) there is
-  # nothing to say a snapshot applies, so snapshots stay off.
+  # commit every run of it starts from.
   local session_id base_sha resumed snapshot_dir=""
   session_id=$(jq -r '.session.id // empty' <<<"$response" | tr -cd 'A-Za-z0-9_-')
   base_sha=$(jq -r '.session.base_sha // empty' <<<"$response" | tr -cd 'a-f0-9')
   resumed=$(jq -r '.session.resumed // false' <<<"$response")
-  if [[ -n "$session_id" && -n "$base_sha" ]]; then
-    case "${CLACTION_STORAGE:-off}" in
-      off) ;;
-      folder) snapshot_dir="${CLACTION_SNAPSHOT_FOLDER:?storage: folder needs snapshot-folder}/$session_id" ;;
-      *) snapshot_dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/claction-snapshot" ;;
-    esac
-  elif [[ "${CLACTION_STORAGE:-off}" != off ]]; then
-    log "snapshots off: the session has no pinned commit (is the Claction control plane up to date?)"
-  fi
+  [[ -n "$session_id" && -n "$base_sha" ]] || { log "Claction did not say which session this is"; exit 1; }
+  case "${CLACTION_STORAGE:-off}" in
+    off) ;;
+    folder) snapshot_dir="${CLACTION_SNAPSHOT_FOLDER:?storage: folder needs snapshot-folder}/$session_id" ;;
+    *) snapshot_dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/claction-snapshot" ;;
+  esac
   output session-id "$session_id"
   output base-sha "$base_sha"
   output resumed "$resumed"
@@ -125,13 +121,70 @@ claim_phase() {
     printf 'CLACTION_BASE_SHA=%q\n' "$base_sha"
     printf 'CLACTION_RESUMED=%q\n' "$resumed"
     printf 'CLACTION_SNAPSHOT_DIR=%q\n' "$snapshot_dir"
+    printf 'CLACTION_ORDER_ID=%q\n' "$CLACTION_ORDER_ID"
   } > "$work/claim.env"
+}
+
+# Print this run's GitHub OIDC token, for Claction. The caller masks it: this runs inside $(...),
+# where a mask command would become part of the value. <request url> <request token>
+oidc_token() {
+  local token
+  token=$(curl -fsS -H "Authorization: bearer $2" "$1&audience=${CLACTION_OIDC_AUDIENCE:-claction}" | jq -r .value)
+  [[ -n "$token" && "$token" != null ]] || { log "no OIDC token in response"; exit 1; }
+  printf '%s' "$token"
+}
+
+# Get the session's work order into $work/work-order, just before the runner starts.
+# Claction answers 202 when this is the right run but no work order is current: the lease on
+# the last one ran out while this job was queued or setting up, and Anthropic has not offered the
+# session again yet. That takes a poll or two, so ask again. <oidc request url> <oidc request token>
+fetch_work_order() {
+  local wait_min="${CLACTION_ORDER_WAIT_MIN:-15}" deadline status body told=0 pause errors=0 oidc
+  deadline=$(( $(date +%s) + wait_min * 60 ))
+  body="$work/work-order.reply"
+  while :; do
+    # A fresh token each time: one does not outlive a long wait.
+    oidc=$(oidc_token "$1" "$2")
+    mask "$oidc"
+    status=$(curl -sS -o "$body" -w '%{http_code}' -X POST "$CLACTION_ORIGIN/runner/work-order" \
+      -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" \
+      -d "$(jq -nc --arg o "$CLACTION_ORDER_ID" '{order_id: $o, phase: "work-order"}')" 2>/dev/null) || status=000
+    case "$status" in
+      200)
+        local work_order
+        work_order=$(jq -r '.work_order_jwt // empty' "$body")
+        rm -f "$body"
+        [[ -n "$work_order" ]] || { log "Claction sent no work order"; exit 1; }
+        mask "$work_order"
+        printf '%s' "$work_order" > "$work/work-order"
+        return 0
+        ;;
+      202)
+        if [[ "$told" == 0 ]]; then log "the session's work order ran out during setup; waiting for the next one (up to $wait_min minutes)"; told=1; fi
+        pause=$(jq -r '.retry_after // 5' "$body" 2>/dev/null || echo 5)
+        ;;
+      000 | 5??)
+        # Claction unreachable or failing: a few tries, not the whole wait.
+        errors=$((errors + 1))
+        if (( errors > 5 )); then log "could not reach Claction for the work order (HTTP $status)"; rm -f "$body"; exit 1; fi
+        pause=3
+        ;;
+      *)
+        log "claim refused: $(cat "$body" 2>/dev/null)"
+        rm -f "$body"
+        exit 1
+        ;;
+    esac
+    if (( $(date +%s) >= deadline )); then log "no work order after $wait_min minutes: giving up"; rm -f "$body"; exit 1; fi
+    [[ "$pause" =~ ^[0-9]+$ ]] || pause=5
+    sleep "$pause"
+  done
 }
 
 if [[ "$phase" != run ]]; then claim_phase; fi
 [[ "$phase" == claim ]] && exit 0
 
-# The claim's reply (minus the work order, which stays in its own file): the preview token, the
+# The claim's reply: the preview token, the
 # previews this session opened in earlier runs ([{port, url}]: their URLs work again once
 # reopened), and the session's snapshot settings.
 preview_token=$(jq -r '.preview_token // empty' "$work/claim.json")
@@ -139,7 +192,11 @@ earlier_previews=$(jq -r '(.previews // [])[] | "- port \(.port): \(.url)"' "$wo
 # shellcheck disable=SC1091
 source "$work/claim.env"
 
-# Claude can use any credential the session can read: clear the job's (spec §5).
+# Claude can use any credential the session can read: clear the job's (spec §5). The OIDC request
+# is kept in two shell variables (not exported, so no child process gets them) for the one call
+# left to make with it, fetch_work_order; they go when this process becomes the runner.
+oidc_request_url="${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+oidc_request_token="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
 unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_RUNTIME_TOKEN \
   ACTIONS_CACHE_URL ACTIONS_RESULTS_URL GITHUB_TOKEN GH_TOKEN
 
@@ -196,7 +253,7 @@ unset workspace origin
 
 # Session snapshots: restore the session's saved workspace in the runner's command hook, save it
 # after the runner exits (action.yml). Both only when this checkout is on the commit the session
-# is pinned to: a snapshot is a delta on that commit, so it is never applied to another one.
+# starts from: a snapshot is a delta on that commit, so it is never applied to another one.
 snapshot_on=false
 if [[ -n "${CLACTION_SNAPSHOT_DIR:-}" ]]; then
   if [[ -z "$shared_workspace" ]]; then
@@ -206,7 +263,7 @@ if [[ -n "${CLACTION_SNAPSHOT_DIR:-}" ]]; then
     if [[ "$checkout_head" == "$CLACTION_BASE_SHA" ]]; then
       snapshot_on=true
     else
-      log "snapshots off: this checkout is at ${checkout_head:0:10}, but the session is pinned to ${CLACTION_BASE_SHA:0:10}. Check out inputs.base_sha in claction.yml (see the template)"
+      log "snapshots off: this checkout is at ${checkout_head:0:10}, but the session starts from ${CLACTION_BASE_SHA:0:10}. The checkout step in claction.yml must not name another ref (see the template)"
     fi
   fi
 fi
@@ -231,26 +288,40 @@ fi
   printf 'CLACTION_SNAPSHOT_EXCLUDE=%q\n' "${CLACTION_SNAPSHOT_EXCLUDE:-}"
   printf 'CLACTION_SNAPSHOT_INCLUDE=%q\n' "${CLACTION_SNAPSHOT_INCLUDE:-}"
 } > "$work/state.env"
+session_repo="$shared_workspace"
 unset shared_workspace checkout_head
 
-# Notes for Claude: the runner seeds the session's config from $HOME/.claude. Claude Code also
-# reads the managed CLAUDE.md whatever the session's config dir; it's only written on
-# GitHub-hosted runners, which are thrown away after the job.
+# What Claude is told, in two places. The runner copies $HOME/.claude into each session's config
+# when it starts (its --host-config-dir: CLAUDE.md, skills/, settings), so both are written here,
+# before the exec. Neither is saved in a snapshot: every run writes them again.
+#
+#   CLAUDE.md                 in Claude's context on every turn. Only what must change what it does
+#                             unprompted: whether its work is saved, when the session pauses, that
+#                             the commands exist, what an earlier run left behind.
+#   skills/claction/SKILL.md  how to use each command. Only its description is in context; Claude
+#                             loads the rest when a task calls for it.
+#
+# /etc/claude-code/CLAUDE.md (Claude Code's organization-policy file) is left alone: Claude Code
+# loads it in addition to ~/.claude/CLAUDE.md, so the notes would appear twice.
 add_note() {
   mkdir -p "$HOME/.claude" && printf '%s\n\n' "$1" >> "$HOME/.claude/CLAUDE.md"
-  if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] && sudo -n true 2>/dev/null; then
-    # Readable by the runner's user: this script's umask (077) would make it root-only.
-    sudo install -d -m 755 /etc/claude-code && printf '%s\n\n' "$1" | sudo tee -a /etc/claude-code/CLAUDE.md >/dev/null &&
-      sudo chmod 644 /etc/claude-code/CLAUDE.md
-  fi
 }
+skill_dir="$HOME/.claude/skills/claction"
+rm -rf "$skill_dir"
+mkdir -p "$skill_dir"
+# The commands this run has, and for each what a user would ask for: the skill's description is
+# made from these (it decides when Claude loads the skill), so it never offers what is switched off.
+skill_commands=()
+skill_asks=()
+add_skill() { printf '%s\n\n' "$1" >> "$skill_dir/body.md"; }
 # No apostrophes in these notes: macOS bash 3.2 misreads one in a heredoc inside $(...).
 if [[ "$snapshot_on" == true ]]; then
-  note=$(cat <<'NOTE'
+  note=$(cat <<NOTE
 ## Saving work (Claction runner)
 
-This session runs on a temporary GitHub Actions runner. When the user goes quiet for a while the
-runner is released, and their next message resumes the session on a fresh one. Claction then puts
+This session runs on a temporary GitHub Actions runner. After ${CLACTION_IDLE_MIN:-2} minutes without
+a message from the user the runner is released, and their next message resumes the session on a
+fresh one. Claction then puts
 the repository back as you left it: the branch and HEAD, local commits, staged and unstaged
 changes, untracked files, stashes, and a merge, rebase or cherry-pick in progress. Your home folder
 comes back too.
@@ -263,31 +334,31 @@ work-in-progress just to save it.
 NOTE
   )
 else
-  note=$(cat <<'NOTE'
+  note=$(cat <<NOTE
 ## Saving work (Claction runner)
 
-This session runs on a temporary GitHub Actions runner. When the user goes quiet for a while the
-runner is released, and their next message resumes the session on a fresh one: anything not
-pushed to GitHub is gone. So at the end of every turn in which you changed files, commit and push
-your branch (`git push -u origin HEAD`), even when the work is not finished.
+This session runs on a temporary GitHub Actions runner. After ${CLACTION_IDLE_MIN:-2} minutes without
+a message from the user the runner is released, and their next message resumes the session on a
+fresh one: anything not pushed to GitHub is gone. So at the end of every turn in which you changed
+files, commit and push your branch (\`git push -u origin HEAD\`), even when the work is not finished.
 NOTE
   )
 fi
 add_note "$note"
 
-# Previews: `claction-preview open <port>` (preview.mjs), on PATH for the session, and a note
-# telling Claude it exists.
+# Previews: `claction-preview open <port>` (preview.mjs), on PATH for the session, and a skill
+# section saying how to use it.
 if [[ -n "$preview_token" ]]; then
   preview_dir="$HOME/.claction-preview"
   mkdir -p "$preview_dir/bin"
-  jq -n --arg api "$CLACTION_API_URL" --arg token "$preview_token" '{api_url: $api, token: $token}' > "$preview_dir/config.json"
+  jq -n --arg origin "$CLACTION_ORIGIN" --arg token "$preview_token" '{claction_origin: $origin, token: $token}' > "$preview_dir/config.json"
   printf '#!/usr/bin/env bash\nexec node %q --state %q "$@"\n' "$action_dir/preview.mjs" "$preview_dir" > "$preview_dir/bin/claction-preview"
   chmod 755 "$preview_dir/bin/claction-preview"
   export PATH="$preview_dir/bin:$PATH"
   note=$(cat <<'NOTE'
-## Sharing a running app (Claction previews)
+## Sharing a running app: claction-preview
 
-This session runs on a GitHub Actions runner. To let the user open a web app you started here
+To let the user open a web app you started here
 (a dev server, Storybook, docs), start it, then run:
 
     claction-preview open <port>
@@ -305,14 +376,18 @@ returned a server error, or Claction refused someone without access to the repos
 does, fix what you can (start the app again), tell the user, and start the watch again.
 NOTE
 )
+  add_skill "$note"
+  skill_commands+=("claction-preview")
+  skill_asks+=("to share, open or preview an app running here")
   if [[ -n "$earlier_previews" ]]; then
-    note+=$(printf '\n\n%s\n%s\n%s\n' \
+    note=$(printf '%s\n\n%s\n%s\n%s\n' \
+      "## Previews this session had open (Claction)" \
       "This session was resumed on a fresh runner. Before the pause it had these previews open, and the" \
       "app isn't running here yet. When the user wants it back, start it again and run \`claction-preview open <port>\`:" \
       "the URLs stay the same.")
     note+=$'\n'"$earlier_previews"
+    add_note "$note"
   fi
-  add_note "$note"
   unset note
   # When the session ends on this runner, detach its tunnel right away (the URL then shows a
   # "paused" page linking to the session) instead of waiting for the cron sweeper.
@@ -345,34 +420,45 @@ hold_file="${hold_file:-$work/hold}"
 hold_on=false
 [[ -n "${preview_dir:-}" ]] && hold_on=true
 
+# The session's own commands, on its PATH: each is a two-line script that reads what job.sh knows
+# about this run from one file and runs the command's script.
+commands_bin="$work/bin"
+commands_env="$work/commands.env"
+mkdir -p "$commands_bin"
+: > "$commands_env"
+command_env() { printf '%s=%q\n' "$1" "$2" >> "$commands_env"; } # <name> <value>
+add_command() { # <name> <script>
+  printf '#!/usr/bin/env bash\nset -a\nsource %q\nset +a\nexec bash %q "$@"\n' "$commands_env" "$action_dir/$2" > "$commands_bin/$1"
+  chmod 755 "$commands_bin/$1"
+}
+export PATH="$commands_bin:$PATH"
+
 # Keep awake (keep-awake.sh): `claction-keep-awake <minutes>`, on PATH for the session, keeps it
 # on this runner that long even if the user goes quiet, up to CLACTION_KEEP_MAX_MIN (0: off).
 keep_max="${CLACTION_KEEP_MAX_MIN:-60}"
 [[ "$keep_max" =~ ^[0-9]+$ ]] || { log "keep-awake-max-minutes must be a whole number of minutes (got '$keep_max')"; exit 1; }
 keep_file=""
+# When this runner stops whatever the hold file says: the session cap, or the pause before the
+# job's timeout, whichever comes first (claction-keep-awake and claction-session tell Claude).
+started_at=$(date +%s)
+ends_at="${retire_at:-}"
+if [[ "${CLACTION_MAX_MIN:-10}" =~ ^[0-9]+$ ]]; then
+  cap_at=$(( started_at + ${CLACTION_MAX_MIN:-10} * 60 ))
+  if [[ -z "$ends_at" ]] || (( cap_at < ends_at )); then ends_at="$cap_at"; fi
+fi
+command_env CLACTION_IDLE_MIN "${CLACTION_IDLE_MIN:-2}"
+command_env CLACTION_RUNNER_STARTED "$started_at"
+command_env CLACTION_RUNNER_ENDS_AT "$ends_at"
 if (( keep_max > 0 )); then
   hold_on=true
   keep_file="$work/keep-until"
   rm -f "$keep_file"
-  # When this runner stops whatever the hold file says: the session cap, or the pause before
-  # the job's timeout, whichever comes first.
-  ends_at="${retire_at:-}"
-  if [[ "${CLACTION_MAX_MIN:-10}" =~ ^[0-9]+$ ]]; then
-    cap_at=$(( $(date +%s) + ${CLACTION_MAX_MIN:-10} * 60 ))
-    if [[ -z "$ends_at" ]] || (( cap_at < ends_at )); then ends_at="$cap_at"; fi
-  fi
-  keep_bin="$work/bin"
-  mkdir -p "$keep_bin"
-  {
-    printf '#!/usr/bin/env bash\n'
-    printf 'export CLACTION_KEEP_FILE=%q CLACTION_HOLD_FILE=%q CLACTION_KEEP_MAX_MIN=%q CLACTION_IDLE_MIN=%q CLACTION_RUNNER_ENDS_AT=%q\n' \
-      "$keep_file" "$hold_file" "$keep_max" "${CLACTION_IDLE_MIN:-2}" "$ends_at"
-    printf 'exec bash %q "$@"\n' "$action_dir/keep-awake.sh"
-  } > "$keep_bin/claction-keep-awake"
-  chmod 755 "$keep_bin/claction-keep-awake"
-  export PATH="$keep_bin:$PATH"
+  command_env CLACTION_KEEP_FILE "$keep_file"
+  command_env CLACTION_HOLD_FILE "$hold_file"
+  command_env CLACTION_KEEP_MAX_MIN "$keep_max"
+  add_command claction-keep-awake keep-awake.sh
   note=$(cat <<NOTE
-## Staying on the runner (Claction keep-awake)
+## Staying on the runner: claction-keep-awake
 
 After ${CLACTION_IDLE_MIN:-2} minutes without a message from the user, this session is released
 from its runner, and their next message resumes it on a new one. Background tasks you started
@@ -386,10 +472,110 @@ undoes it. Only do this when the user asks or clearly needs it: a kept runner co
 GitHub Actions minutes.
 NOTE
   )
-  add_note "$note"
+  add_skill "$note"
+  skill_commands+=("claction-keep-awake")
+  skill_asks+=("to keep the session awake, or says they will be back later")
   unset note
 fi
 if [[ "$hold_on" == true ]]; then runner_extra+=(--hold-idle-file "$hold_file"); fi
+
+# Session control (session.sh): `claction-session`, on PATH for the session, lets Claude see its own
+# runner (status), release the session or restart it on a fresh runner (end, restart), and add
+# ignored files to its snapshot (include). The runner is this process: the exec below keeps the PID.
+session_control="${CLACTION_SESSION_CONTROL:-true}"
+case "$session_control" in true | false) ;; *) log "session-control must be true or false (got '$session_control')"; exit 1 ;; esac
+if [[ "$session_control" == true ]]; then
+  command_env CLACTION_RUNNER_PID "$$"
+  command_env CLACTION_SESSION_DELAY_SEC "${CLACTION_SESSION_DELAY_SEC:-15}"
+  command_env CLACTION_POST_SESSION_HOOK "$hooks_dir/post-session"
+  # In the home folder, so a snapshot carries the list to the next run.
+  command_env CLACTION_INCLUDE_FILE "$HOME/.claction/include"
+  command_env CLACTION_SESSION_REPO "$session_repo"
+  command_env CLACTION_SNAPSHOT_ON "$snapshot_on"
+  command_env CLACTION_SNAPSHOT_INCLUDE "${CLACTION_SNAPSHOT_INCLUDE:-}"
+  command_env CLACTION_SNAPSHOT_EXCLUDE "${CLACTION_SNAPSHOT_EXCLUDE:-}"
+  command_env CLACTION_RESUMED "${CLACTION_RESUMED:-false}"
+  add_command claction-session session.sh
+  note=$(cat <<'NOTE'
+## The session itself: claction-session
+
+- `claction-session status`: when this runner started and stops, the idle release, what holds the
+  session, what the snapshot keeps, and anything pending. Run it before you plan work that depends
+  on how long the runner has left.
+- `claction-session end`: release the session from its runner now (the work is done, or the user
+  asks you to stop). About 15 seconds later the runner pauses it and the next message from the user
+  resumes it on a fresh runner. This is how to stop using GitHub Actions minutes.
+- `claction-session restart`: get a fresh runner at once (the environment is broken or stale, a
+  process is stuck, new dependencies must be installed). The session starts again on a new runner,
+  usually within two minutes, and then waits for the user.
+
+After `end` or `restart`, finish your reply and start no other work. Use them when the user asks
+or the session cannot go on: a restart costs a new Actions job.
+
+### What comes back after a pause, and keeping more of it
+
+A pause throws this machine away. The next run gets back everything git tracks, untracked files it
+does not ignore (so: commits, staged and unstaged changes, new files, stashes) and your whole home
+folder. It does not get back files git ignores, such as dependencies and build output: the setup
+steps of the repository rebuild those. Two lists decide which ignored files are saved anyway:
+
+- The repository owner sets `snapshot-include` (always saved) and `snapshot-exclude` (never saved)
+  in the workflow. You cannot change them. `claction-session include`, with nothing after it, shows
+  both, and what you have added.
+- `claction-session include <path>` adds an ignored file or folder of this repository to what is
+  saved. Your list is ~/.claction/include, one path per line: edit it to take one off. Use it for
+  something that is costly or impossible to rebuild: a local database, generated fixtures, an .env
+  the user filled in. Do not use it for dependencies or build output. A path the owner excludes is
+  refused.
+
+Before you tell the user that an ignored file will survive a pause, check it is on one of the lists.
+
+Be careful with secrets: a snapshot is not encrypted, and the repository workflows can read the
+cache it is stored in. Include a secret only when the user asked you to or said it is fine;
+otherwise leave it out and tell the user it will not come back.
+NOTE
+  )
+  add_skill "$note"
+  skill_commands+=("claction-session")
+  skill_asks+=("to stop, end, pause or restart the session or its runner" "to keep files such as an .env or a local database across a pause" "how long this session lasts or what is saved")
+  unset note
+fi
+
+# The note that points at the skill, or no skill at all when this run has no commands.
+if (( ${#skill_commands[@]} > 0 )); then
+  # shellcheck disable=SC2016 # the backticks are literal
+  commands=$(printf '`%s`, ' "${skill_commands[@]}")
+  {
+    # One line of plain YAML: nothing here or in skill_asks may contain a colon followed by a space.
+    printf -- '---\nname: claction\n'
+    printf 'description: How to manage this session and its GitHub Actions runner with the claction commands (%s). Load it before running one, and whenever the user asks %s.\n' \
+      "$(printf '%s, ' "${skill_commands[@]}" | sed 's/, $//')" "$(printf '%s; ' "${skill_asks[@]}" | sed 's/; $//')"
+    printf -- '---\n\n# Claction: looking after this session\n\n'
+    printf 'This session runs on a temporary GitHub Actions runner that Claction started. These commands are on\n'
+    printf 'your PATH. Each section says when to use one and what it costs the user.\n\n'
+    cat "$skill_dir/body.md"
+  } > "$skill_dir/SKILL.md"
+  rm -f "$skill_dir/body.md"
+  note=$(cat <<NOTE
+## Managing this session (Claction)
+
+You have these commands for the session itself: ${commands%, }.
+The \`claction\` skill says how to use them and what each costs the user: load it before you run
+one, and when the user asks for something one of them does.
+NOTE
+  )
+  add_note "$note"
+  unset note commands
+else
+  rm -rf "$skill_dir"
+  rmdir "$HOME/.claude/skills" 2>/dev/null || true
+fi
+
+# The work order, now that nothing slow is left to do.
+: "${CLACTION_ORDER_ID:?CLACTION_ORDER_ID is required}"
+[[ -n "$oidc_request_url" && -n "$oidc_request_token" ]] || { log "no OIDC request to fetch the work order with: the job needs permissions: id-token: write"; exit 1; }
+fetch_work_order "$oidc_request_url" "$oidc_request_token"
+unset oidc_request_url oidc_request_token
 
 log "starting runner (HOME=$HOME)"
 # The save step only saves for a job that got this far: the session was claimed and is about to start here.

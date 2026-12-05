@@ -4,7 +4,8 @@ Runs a [Claude Code](https://code.claude.com) self-hosted session on a GitHub Ac
 [Claction](https://claction.dev) dispatches your repository's runner workflow.
 
 Claction watches your Claude Code self-hosted environment. When someone starts a session, it
-dispatches `.github/workflows/claction.yml` in that repository with a work order ID. This action
+dispatches `.github/workflows/claction.yml` in that repository with a work order ID and its own
+address. This action
 installs Claude Code, proves which run it is with a GitHub OIDC token to get the session's work
 order, and runs the session on the runner. Your code and conversation go between the runner and
 Anthropic, never through Claction. No secrets are stored in your repository.
@@ -29,10 +30,9 @@ on:
         description: Claction work order ID
         required: true
         type: string
-      base_sha:
-        description: The commit this session starts from (set on resumes when Claction can't create a session branch)
-        required: false
-        default: ""
+      claction_origin:
+        description: The Claction that dispatched this run
+        required: true
         type: string
 
 permissions:
@@ -47,32 +47,20 @@ jobs:
       # Your usual CI setup (toolchains, dependencies, private packages) goes here.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.base_sha || github.sha }}
           persist-credentials: false
 
       - uses: corydolphin/claction-setup@v1
         with:
           order-id: ${{ inputs.order_id }}
+          claction-origin: ${{ inputs.claction_origin }}
 ```
 
 ## Inputs
 
-| Input | Default | |
-|---|---|---|
-| `order-id` | (required) | The work order ID Claction dispatched (`inputs.order_id`). |
-| `api-url` | `https://claction.dev` | Claction's API. |
-| `claude-code-version` | pinned | Claude Code version to install from npm. |
-| `idle-minutes` | `15` | Release the session after this long without user input; the next message resumes it. |
-| `max-minutes` | `60` | Hard cap on one session's run on this runner. Keep `timeout-minutes` above it. |
-| `keep-awake-max-minutes` | `60` | The longest a session may ask to stay on its runner while you're quiet: Claude runs `claction-keep-awake <minutes>` when you ask it to keep the session. Never past `max-minutes`. `0` turns it off. See [keeping a session awake](../../docs/how-this-works.md#when-a-session-pauses-and-keeping-it-awake). |
-| `job-timeout-minutes` | `80` | The job's `timeout-minutes`: the session is paused cleanly 10 minutes before it, so the snapshot has time to save. Keep them equal. |
-| `startup-minutes` | `5` | Release a session that gets no message this soon after starting (opening a paused session wakes it). |
-| `share-checkout` | `true` | The session works in the job's checkout, with whatever earlier steps installed there (`node_modules`, virtualenvs, builds). `false`: a fresh clone (and no snapshots). |
-| `storage` | `actions-cache` | Where the session's workspace is saved between runs: `actions-cache` (also covers Depot), `runs-on` (Magic Cache), `blacksmith` (sticky disk per session), `folder`, or `off`. See [Session snapshots](#session-snapshots). |
-| `snapshot-max-mb` | `4096` | Largest snapshot to keep (what the session changed, plus its home folder). A bigger one is not saved. |
-| `snapshot-exclude` | | Paths or patterns, one per line or comma-separated, to leave out of a snapshot: large untracked files, home-folder paths. |
-| `snapshot-include` | | Files git ignores to keep anyway, as paths or globs (`.env`, `**/*.db`). Other ignored files are rebuilt by your setup steps. |
-| `snapshot-folder` | | With `storage: folder`: a folder on the runner that outlives the job. Each session gets a subfolder. |
+`order-id` and `claction-origin` are required, and both come from the dispatch. Every other input is described, with its default, in
+[action.yml](action.yml): how long a session stays on a runner (`idle-minutes`, `max-minutes`,
+`keep-awake-max-minutes`), what Claude may do about its own session (`session-control`), and where
+and what a snapshot saves (`storage`, `snapshot-*`).
 
 ## Notes
 
@@ -111,16 +99,13 @@ steps are the same each time. Sessions almost always start from the default bran
       branches-ignore: ['claction/session/**']
   ```
 
-- **Low-permission mode.** Creating the branch needs the App's *Contents: write*. An installation
-  without it still works: Claction dispatches on the default branch (Actions permission only) and passes
-  the session's commit as the `base_sha` input on each resume, which the checkout step above uses
-  (`ref: ${{ inputs.base_sha || github.sha }}`). The checkout, lockfile and caches are still the same
-  each time, but the workflow file is the default branch's current one. A workflow without the
-  `base_sha` input still runs the session, without snapshots.
+- **The App needs *Contents: read and write*.** That is what creates and deletes the branch. An
+  installation without it can't run sessions: the session is refused with a message asking an owner
+  to approve the permission in the App's installation settings.
 
 ## Session snapshots
 
-When a session pauses, what it changed on top of its pinned commit is saved; when it resumes on a fresh
+When a session pauses, what it changed on top of its base commit is saved; when it resumes on a fresh
 runner, it comes back before Claude starts: the branch and HEAD, local commits, staged and unstaged
 changes, untracked files, stashes, a merge or rebase in progress, Git LFS files, submodules' work and the
 session's home folder. Files git ignores are rebuilt by your setup steps from the same commit; list any

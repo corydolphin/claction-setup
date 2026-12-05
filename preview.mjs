@@ -335,9 +335,9 @@ async function ensureProxy(dir) {
 // Commands
 
 async function api(dir, method, body, query = "") {
-  const { api_url, token } = readJson(join(dir, "config.json"), {});
-  if (!api_url || !token) throw new Error("this job has no preview token (Claction didn't hand one out)");
-  const res = await fetch(`${api_url}/runner/preview${query}`, {
+  const { claction_origin, token } = readJson(join(dir, "config.json"), {});
+  if (!claction_origin || !token) throw new Error("this job has no preview token (Claction didn't hand one out)");
+  const res = await fetch(`${claction_origin}/runner/preview${query}`, {
     method,
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     ...(body && { body: JSON.stringify(body) }),
