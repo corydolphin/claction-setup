@@ -1,28 +1,37 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400" role="img" aria-label="claction.dev: Claude Code sessions on your own GitHub Actions runners">
-  <rect width="1200" height="400" rx="20" fill="#1c1917" stroke="#3a3532" stroke-width="1.5"/>
-  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif">
-    <text x="64" y="160" font-size="74" font-weight="750" letter-spacing="-2.5" fill="#fafaf9">claction<tspan fill="#fb923c">.dev</tspan></text>
-    <text x="66" y="222" font-size="28" fill="#d6d3d1">Claude Code sessions, on your</text>
-    <text x="66" y="260" font-size="28" fill="#d6d3d1">own GitHub Actions runners.</text>
-    <rect x="64" y="300" width="164" height="38" rx="19" fill="none" stroke="#3a3532" stroke-width="1.5"/>
-    <text x="146" y="325" text-anchor="middle" font-size="17" fill="#d6d3d1">Your toolchain</text>
-    <rect x="240" y="300" width="135" height="38" rx="19" fill="none" stroke="#3a3532" stroke-width="1.5"/>
-    <text x="307.5" y="325" text-anchor="middle" font-size="17" fill="#d6d3d1">Your caches</text>
-    <rect x="387" y="300" width="182" height="38" rx="19" fill="none" stroke="#3a3532" stroke-width="1.5"/>
-    <text x="478" y="325" text-anchor="middle" font-size="17" fill="#d6d3d1">No extra sandbox</text>
+  <defs>
+    <radialGradient id="glow" cx="78%" cy="55%" r="55%">
+      <stop offset="0" stop-color="#392846" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#392846" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="0.75" y="0.75" width="1198.5" height="398.5" rx="16" fill="#121019" stroke="#3b3048" stroke-width="1.5"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="398.5" rx="16" fill="url(#glow)"/>
+  <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace">
+    <text x="62" y="150" font-size="68" font-weight="800" letter-spacing="-3" fill="#dcff8c">claction_</text>
+    <text x="64" y="212" font-size="24" fill="#f6ecd9">Claude Code sessions on your</text>
+    <text x="64" y="248" font-size="24" fill="#f6ecd9">own GitHub Actions runners.</text>
+    <rect x="64" y="298" width="154" height="34" rx="4" fill="#191622" stroke="#4f3e60" stroke-width="1.5"/>
+    <text x="141" y="320" text-anchor="middle" font-size="15" fill="#c6a0eb">your toolchain</text>
+    <rect x="228" y="298" width="126" height="34" rx="4" fill="#191622" stroke="#4f3e60" stroke-width="1.5"/>
+    <text x="291" y="320" text-anchor="middle" font-size="15" fill="#c6a0eb">your caches</text>
+    <rect x="364" y="298" width="136" height="34" rx="4" fill="#191622" stroke="#4f3e60" stroke-width="1.5"/>
+    <text x="432" y="320" text-anchor="middle" font-size="15" fill="#c6a0eb">your runners</text>
   </g>
-  <rect x="640" y="64" width="496" height="272" rx="14" fill="#0c0a09" stroke="#3a3532" stroke-width="1.5"/>
-  <circle cx="666" cy="90" r="6" fill="#57534e"/>
-  <circle cx="686" cy="90" r="6" fill="#57534e"/>
-  <circle cx="706" cy="90" r="6" fill="#57534e"/>
-  <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="18">
-    <text x="668" y="156" fill="#a8a29e">you</text>
-    <text x="776" y="156" fill="#f5f5f4">Fix the flaky login test</text>
-    <text x="668" y="200" fill="#fb923c">claction</text>
-    <text x="776" y="200" fill="#f5f5f4">dispatched claction.yml</text>
-    <text x="668" y="244" fill="#a8a29e">runner</text>
-    <text x="776" y="244" fill="#f5f5f4">ready in 15s · cache hit</text>
-    <text x="668" y="288" fill="#a8a29e">claude</text>
-    <text x="776" y="288" fill="#f5f5f4">pushed claude/fix-login <tspan fill="#4ade80">✓</tspan></text>
+  <rect x="636" y="60" width="500" height="280" rx="10" fill="#1d1d1f" stroke="#555559" stroke-width="1.5"/>
+  <path d="M646 60 H1126 A10 10 0 0 1 1136 70 V96 H636 V70 A10 10 0 0 1 646 60 Z" fill="#333336"/>
+  <path d="M636 96 H1136" stroke="#424245" stroke-width="1"/>
+  <circle cx="656" cy="78" r="6" fill="#ff6058"/>
+  <circle cx="676" cy="78" r="6" fill="#ffbd2e"/>
+  <circle cx="696" cy="78" r="6" fill="#28c840"/>
+  <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="17">
+    <text x="660" y="152" fill="#beb0ca">you</text>
+    <text x="772" y="152" fill="#f0f0f0">Fix the flaky login test</text>
+    <text x="660" y="194" fill="#dcff8c">claction</text>
+    <text x="772" y="194" fill="#f0f0f0">dispatched claction.yml</text>
+    <text x="660" y="236" fill="#ffcf83">runner</text>
+    <text x="772" y="236" fill="#f0f0f0">ready in 15s · cache hit</text>
+    <text x="660" y="278" fill="#d99679">claude</text>
+    <text x="772" y="278" fill="#f0f0f0">pushed claude/fix-login <tspan fill="#3fb950">✓</tspan></text>
   </g>
 </svg>
