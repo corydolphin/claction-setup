@@ -49,7 +49,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: corydolphin/claction-setup@v1
+      - uses: corydolphin/claction-setup@v2
         with:
           order-id: ${{ inputs.order_id }}
           claction-origin: ${{ inputs.claction_origin }}
