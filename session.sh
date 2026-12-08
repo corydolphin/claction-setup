@@ -140,7 +140,7 @@ case "${1:-}" in
       if ! git -C "$repo" check-ignore -q -- "$rel" 2>/dev/null; then echo "$rel: the snapshot already has it (git does not ignore it); nothing to add."; continue; fi
       if grep -qxF -- "$rel" "$list"; then echo "$rel: already included."; else printf '%s\n' "$rel" >> "$list"; echo "$rel: included."; fi
     done
-    echo "A snapshot is not encrypted and the repository's workflows can read its cache: include a secret only when the user said to."
+    echo "A snapshot is stored encrypted, but the repository's workflow runs on this machine and can read it: include a secret only when the user said to."
     exit "$rc"
     ;;
   end | restart)

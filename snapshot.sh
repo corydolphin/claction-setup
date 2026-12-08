@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Save or restore a session's workspace, so a resumed session finds its git state, its uncommitted
-# and untracked work and its home folder where it left them. docs/how-this-works.md explains the
+# and untracked work and its home folder where it left them. specs/how-this-works.md explains the
 # design for users; spec §5 ("Session snapshots") has the decisions.
 #
 #   snapshot.sh save DIR      record the session's workspace in DIR
@@ -321,6 +321,33 @@ restore_repo() { # <repo> <src>
   done < "$src/submodules.txt"
 }
 
+# The restore allow-lists (specs/06-security-model.md, "The session key"): checked for the whole
+# snapshot, submodules included, before anything is restored, so a refusal leaves nothing half done.
+tar_check() { node "$(dirname "${BASH_SOURCE[0]}")/tar-check.mjs" "$@"; }
+check_repo() { # <src>
+  local src="$1" path k v
+  local only; only="$(IFS=,; echo "${GIT_STATE[*]}"),index,sharedindex.*"
+  tar_check "$src/git-state.tar" --only "$only" --no-symlinks || return 4
+  tar_check "$src/lfs.tar" --only lfs --no-symlinks || return 4
+  if [[ -e "$src/include.tar" ]]; then tar_check "$src/include.tar" --no-dot-git || return 4; fi
+  while read -r k v; do
+    if [[ -n "$k" && ! "$k" =~ ^branch\.[^[:space:]]+$ ]]; then log "refused: $k is not a branch setting"; return 4; fi
+  done < "$src/branch-config"
+  while IFS= read -r k; do
+    if ! safe_relpath "$k"; then log "refused: empty folder "$k" is outside the checkout"; return 4; fi
+  done < "$src/empty-dirs"
+  while IFS= read -r path; do
+    if [[ -z "$path" ]]; then continue; fi
+    if ! safe_relpath "$path"; then log "refused: submodule "$path" is outside the checkout"; return 4; fi
+    if [[ -d "$src/submodules/$path" ]]; then check_repo "$src/submodules/$path" || return 4; fi
+  done < "$src/submodules.txt"
+}
+# A path inside a folder: not absolute, no `..`, never into .git.
+safe_relpath() {
+  [[ -z "$1" ]] && return 0
+  [[ "$1" != /* && "/$1/" != */../* && "/$1/" != */.git/* ]]
+}
+
 marker="$dir/$MARKER"
 marker_value() { sed -n "s/^$1=//p" "$marker" | head -n1; }
 size_mb() { local kb; kb=$(du -sk "$1" | cut -f1); echo $(( (kb + 1023) / 1024 )); }
@@ -365,6 +392,9 @@ restore)
   [[ -f "$dir/repo/meta" && -f "$dir/home.tar" ]] || die 4 "refused: snapshot files are missing"
   [[ -e "$repo/.git" ]] || die 1 "no checkout at $repo to restore into"
   g -C "$repo" cat-file -e "$base^{commit}" 2>/dev/null || die 4 "refused: the base commit ${base:0:10} is not in this checkout"
+  check_repo "$dir/repo" || die 4 "refused: the snapshot holds something restore never writes"
+  never=$(IFS=,; echo "${HOME_OWN[*]}")
+  tar_check "$dir/home.tar" --never "$never" || die 4 "refused: the snapshot holds something restore never writes"
 
   restore_repo "$repo" "$dir/repo"
   mkdir -p "$home"

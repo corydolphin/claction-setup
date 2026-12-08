@@ -49,7 +49,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: corydolphin/claction-setup@v2
+      - uses: corydolphin/claction-setup@v3
         with:
           order-id: ${{ inputs.order_id }}
           claction-origin: ${{ inputs.claction_origin }}
@@ -112,19 +112,19 @@ session's home folder. Files git ignores are rebuilt by your setup steps from th
 you need kept in `snapshot-include`.
 
 A snapshot is a git delta (a `git bundle` of the new objects, plus a few small tars), usually kilobytes
-to megabytes. [How this works](../../docs/how-this-works.md#session-snapshots-your-work-survives-a-pause)
-explains what is saved, the edge cases and the tests that cover each, and the safety rules.
+to megabytes. [How this works](../../specs/how-this-works.md#session-snapshots-your-work-survives-a-pause)
+explains what is saved and the safety rules; [Inside the job](../../specs/04-inside-the-job.md#the-snapshot)
+has the edge cases and the tests that cover each.
+
+The `storage` input picks where snapshots are kept:
 
 | `storage` | Where it lives | Needs |
 |---|---|---|
-| `actions-cache` | The Actions cache (GitHub's, or Depot's, which serves the same API), key `claction-snapshot-<session>-<run>-<attempt>` | Nothing. GitHub evicts after 7 days unused. |
-| `runs-on` | RunsOn Magic Cache (S3), through the same cache API | The `extras=s3-cache` runner label. The action adds `runs-on/action` itself. |
-| `blacksmith` | A [Blacksmith sticky disk](https://docs.blacksmith.sh/blacksmith-caching/stickydisk) per session, mounted inside the action once the session is known | Blacksmith runners. |
-| `folder` | `snapshot-folder/<session>` | A self-hosted runner whose folder survives between jobs. |
-| `off` | Nowhere | |
+| `actions-cache` (default) | The Actions cache (GitHub's, or Depot's, which serves the same API), key `claction-snapshot-<session>-<run>-<attempt>` | Nothing. GitHub evicts after 7 days unused. |
 
-A snapshot is not encrypted: it is readable by whoever can read that storage. Think before listing
-secrets in `snapshot-include`. Snapshots need `git` and `tar` on the runner, and `git-lfs` for
+A snapshot is encrypted with a key only Claction's own runs of that session can get, so whoever can
+read the storage reads nothing. It is plaintext on the runner while a session runs, where your
+workflow's steps can read it: think before listing secrets in `snapshot-include`. Snapshots need `git` and `tar` on the runner, and `git-lfs` for
 repositories that use LFS. With snapshots on, the runner withholds its built-in `gh` from the session
 (it does so for any command hook).
 

@@ -58,10 +58,8 @@ inputs:
   storage:
     description: >-
       Where the session's workspace is saved between runs, so a resumed session finds its
-      uncommitted and untracked work and its local commits. "actions-cache" (default; GitHub's
-      cache, and Depot's, which serves the same API), "runs-on" (RunsOn Magic Cache: needs the
-      `extras=s3-cache` runner label), "blacksmith" (a Blacksmith sticky disk per session), "folder"
-      (a folder that outlives the job, for self-hosted runners; see snapshot-folder), or "off".
+      uncommitted and untracked work and its local commits. Only "actions-cache" for now: GitHub's
+      Actions cache, and Depot's, which serves the same API.
     default: actions-cache
   snapshot-max-mb:
     description: >-
@@ -77,12 +75,8 @@ inputs:
     description: >-
       Files git ignores that a snapshot should keep anyway, as paths or globs in the checkout, one per
       line or comma-separated (`.env`, `**/*.db`). Other ignored files are rebuilt by your setup steps.
-      A snapshot is not encrypted: think before listing secrets.
-    default: ""
-  snapshot-folder:
-    description: >-
-      For storage "folder": a folder on the runner that is still there for the session's next run.
-      Each session gets its own subfolder.
+      A snapshot is stored encrypted, but anything that runs in this workflow can read it while a
+      session runs: think before listing secrets.
     default: ""
 
 runs:
@@ -109,29 +103,19 @@ runs:
         CLACTION_ORDER_ID: ${{ inputs.order-id }}
         CLACTION_ORIGIN: ${{ inputs.claction-origin }}
         CLACTION_STORAGE: ${{ inputs.storage }}
-        CLACTION_SNAPSHOT_FOLDER: ${{ inputs.snapshot-folder }}
       run: bash "$GITHUB_ACTION_PATH/job.sh"
 
-    # Storage backends, pinned to commit SHAs like the rest of this repository's workflows.
-    - name: RunsOn Magic Cache
-      if: inputs.storage == 'runs-on' && steps.claim.outputs.snapshot-dir != ''
-      uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
-
+    # Each storage backend restores here and stores after the save step, each step behind
+    # `inputs.storage == '<name>'`; job.sh refuses a name it doesn't know. Pinned to commit SHAs like
+    # the rest of this repository's workflows.
+    # Only the snapshot Claction recorded, by its exact key (the run that saved it): an older or forged
+    # entry under the same session is never restored. It is still checked before use (job.sh).
     - name: Restore the session's workspace from the cache
-      if: (inputs.storage == 'actions-cache' || inputs.storage == 'runs-on') && steps.claim.outputs.snapshot-dir != ''
+      if: inputs.storage == 'actions-cache' && steps.claim.outputs.snapshot-run-id != ''
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.claim.outputs.snapshot-dir }}
-        # No entry has this exact key: the newest one under the session's prefix is restored.
-        key: claction-snapshot-${{ steps.claim.outputs.session-id }}-restore
-        restore-keys: claction-snapshot-${{ steps.claim.outputs.session-id }}-
-
-    - name: Mount the session's sticky disk
-      if: inputs.storage == 'blacksmith' && steps.claim.outputs.snapshot-dir != ''
-      uses: useblacksmith/stickydisk@61dac6a8aa5927f7d3343d9dbdc8153787d08a1c # v1.8.0
-      with:
-        key: claction-snapshot-${{ steps.claim.outputs.session-id }}
-        path: ${{ steps.claim.outputs.snapshot-dir }}
+        key: claction-snapshot-${{ steps.claim.outputs.session-id }}-${{ steps.claim.outputs.snapshot-run-id }}-1
 
     - name: Run the session
       shell: bash
@@ -167,13 +151,11 @@ runs:
       run: bash "$GITHUB_ACTION_PATH/snapshot-save.sh"
 
     - name: Store the session's workspace in the cache
-      if: always() && steps.save.outputs.saved == 'true' && (inputs.storage == 'actions-cache' || inputs.storage == 'runs-on')
+      if: always() && steps.save.outputs.saved == 'true' && inputs.storage == 'actions-cache'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.claim.outputs.snapshot-dir }}
         key: claction-snapshot-${{ steps.claim.outputs.session-id }}-${{ github.run_id }}-${{ github.run_attempt }}
-
-    # blacksmith and folder storage keep the snapshot where it was saved: nothing more to do.
 
     - name: Remove the work order
       if: always()

@@ -37,10 +37,12 @@
 #   run    read them back, prepare the machine, fetch the work order (waiting for the next one
 #          if the last ran out during setup) and run the runner (never returns)
 #
-# Session snapshots (snapshot.sh): CLACTION_STORAGE (off by default here; the action sets it),
-# CLACTION_SNAPSHOT_FOLDER (storage "folder"), CLACTION_SNAPSHOT_DIR (the folder the snapshot
-# lives in, once storage has mounted it), CLACTION_SNAPSHOT_MAX_MB, CLACTION_SNAPSHOT_EXCLUDE,
-# CLACTION_SNAPSHOT_INCLUDE.
+# Session snapshots (snapshot.sh): CLACTION_STORAGE ("actions-cache", the only backend so far; unset
+# means no snapshots, as when this script runs outside the action), CLACTION_SNAPSHOT_DIR (the folder
+# the storage backend keeps the encrypted snapshot in, once restored), CLACTION_SNAPSHOT_MAX_MB, CLACTION_SNAPSHOT_EXCLUDE,
+# CLACTION_SNAPSHOT_INCLUDE. A snapshot is stored encrypted with the session's key (seal.mjs), which
+# Claction gives only to the run holding the work order: the run phase decrypts it into a private
+# folder before the runner starts, and never passes the key on.
 set -euo pipefail
 
 phase="${CLACTION_PHASE:-all}"
@@ -66,10 +68,9 @@ action_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 claim_phase() {
   # Before claiming: a work order is single-use, so a setup mistake must not cost one.
-  case "${CLACTION_STORAGE:-off}" in
-    off | actions-cache | runs-on | blacksmith) ;;
-    folder) [[ -n "${CLACTION_SNAPSHOT_FOLDER:-}" ]] || { log "storage: folder needs snapshot-folder"; exit 1; } ;;
-    *) log "unknown storage '${CLACTION_STORAGE}' (off, actions-cache, runs-on, blacksmith or folder)"; exit 1 ;;
+  case "${CLACTION_STORAGE:-}" in
+    "" | actions-cache) ;;
+    *) log "unknown storage '${CLACTION_STORAGE}': only actions-cache is supported"; exit 1 ;;
   esac
   : "${CLACTION_ORDER_ID:?CLACTION_ORDER_ID is required}"
   : "${ACTIONS_ID_TOKEN_REQUEST_URL:?no OIDC request URL: the job needs permissions: id-token: write}"
@@ -101,26 +102,32 @@ claim_phase() {
 
   # The session: where its saved workspace belongs (spec §5, "Session branch"). base_sha is the
   # commit every run of it starts from.
-  local session_id base_sha resumed snapshot_dir=""
+  local session_id base_sha resumed snapshot_dir="" snapshot_run snapshot_digest
   session_id=$(jq -r '.session.id // empty' <<<"$response" | tr -cd 'A-Za-z0-9_-')
   base_sha=$(jq -r '.session.base_sha // empty' <<<"$response" | tr -cd 'a-f0-9')
   resumed=$(jq -r '.session.resumed // false' <<<"$response")
+  # The snapshot to restore: the run that saved it (its cache key) and the SHA-256 it reported.
+  # Nothing else is restored, so an older or forged copy in storage is never picked up.
+  snapshot_run=$(jq -r '.session.snapshot.run_id // empty' <<<"$response" | tr -cd '0-9')
+  snapshot_digest=$(jq -r '.session.snapshot.digest // empty' <<<"$response" | tr -cd 'a-f0-9')
   [[ -n "$session_id" && -n "$base_sha" ]] || { log "Claction did not say which session this is"; exit 1; }
-  case "${CLACTION_STORAGE:-off}" in
-    off) ;;
-    folder) snapshot_dir="${CLACTION_SNAPSHOT_FOLDER:?storage: folder needs snapshot-folder}/$session_id" ;;
-    *) snapshot_dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/claction-snapshot" ;;
+  case "${CLACTION_STORAGE:-}" in
+    "") ;;
+    actions-cache) snapshot_dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/claction-snapshot" ;;
   esac
   output session-id "$session_id"
   output base-sha "$base_sha"
   output resumed "$resumed"
   output snapshot-dir "$snapshot_dir"
+  output snapshot-run-id "$snapshot_run"
   # For the run phase, and for the save step after it.
   {
     printf 'CLACTION_SESSION_ID=%q\n' "$session_id"
     printf 'CLACTION_BASE_SHA=%q\n' "$base_sha"
     printf 'CLACTION_RESUMED=%q\n' "$resumed"
     printf 'CLACTION_SNAPSHOT_DIR=%q\n' "$snapshot_dir"
+    printf 'CLACTION_SNAPSHOT_RUN_ID=%q\n' "$snapshot_run"
+    printf 'CLACTION_SNAPSHOT_DIGEST=%q\n' "$snapshot_digest"
     printf 'CLACTION_ORDER_ID=%q\n' "$CLACTION_ORDER_ID"
   } > "$work/claim.env"
 }
@@ -132,6 +139,18 @@ oidc_token() {
   token=$(curl -fsS -H "Authorization: bearer $2" "$1&audience=${CLACTION_OIDC_AUDIENCE:-claction}" | jq -r .value)
   [[ -n "$token" && "$token" != null ]] || { log "no OIDC token in response"; exit 1; }
   printf '%s' "$token"
+}
+
+# Print the reply to the "snapshot-key" phase ({key, run_id, snapshot}), or fail. Only the run
+# Claction dispatched for the session gets it, while no newer run has been. <oidc request url> <oidc request token>
+snapshot_key_reply() {
+  local oidc reply
+  oidc=$(oidc_token "$1" "$2")
+  reply=$(curl -sS --fail-with-body -X POST "$CLACTION_ORIGIN/runner/work-order" \
+    -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg o "$CLACTION_ORDER_ID" '{order_id: $o, phase: "snapshot-key"}')") || return 1
+  jq -e '.key | strings' <<<"$reply" >/dev/null || return 1
+  printf '%s' "$reply"
 }
 
 # Get the session's work order into $work/work-order, just before the runner starts.
@@ -267,29 +286,42 @@ if [[ -n "${CLACTION_SNAPSHOT_DIR:-}" ]]; then
     fi
   fi
 fi
+# The encrypted snapshot lives in the storage folder; its plaintext only ever in $work/snapshot,
+# private to this job, where the command hook restores from and the save step saves into.
+snapshot_store="${CLACTION_SNAPSHOT_DIR:-}"
 if [[ "$snapshot_on" == true ]]; then
   log "snapshots on: ${CLACTION_STORAGE:-?} storage, session $CLACTION_SESSION_ID on ${CLACTION_BASE_SHA:0:10}$([[ "${CLACTION_RESUMED:-false}" == true ]] && echo ", resuming")"
+  CLACTION_SNAPSHOT_DIR="$work/snapshot"
+  rm -rf "$CLACTION_SNAPSHOT_DIR"
+  mkdir -p "$CLACTION_SNAPSHOT_DIR"
   # Run by the runner in place of starting Claude directly; restores, then starts Claude.
   printf '#!/usr/bin/env bash\nset -a\nsource %q\nset +a\nexec bash %q "$@"\n' "$work/state.env" "$action_dir/command-hook.sh" > "$hooks_dir/command"
   chmod 755 "$hooks_dir/command"
 else
   CLACTION_SNAPSHOT_DIR=""
   CLACTION_BASE_SHA=""
+  snapshot_store=""
 fi
-# What the command hook and the save step (snapshot-save.sh) need to know.
-{
-  printf 'CLACTION_STATE_DIR=%q\n' "$work"
-  printf 'CLACTION_SESSION_ID=%q\n' "$CLACTION_SESSION_ID"
-  printf 'CLACTION_BASE_SHA=%q\n' "$CLACTION_BASE_SHA"
-  printf 'CLACTION_SNAPSHOT_DIR=%q\n' "$CLACTION_SNAPSHOT_DIR"
-  printf 'CLACTION_SNAPSHOT_REPO=%q\n' "$shared_workspace"
-  printf 'CLACTION_SNAPSHOT_HOME=%q\n' "$HOME"
-  printf 'CLACTION_SNAPSHOT_MAX_MB=%q\n' "${CLACTION_SNAPSHOT_MAX_MB:-4096}"
-  printf 'CLACTION_SNAPSHOT_EXCLUDE=%q\n' "${CLACTION_SNAPSHOT_EXCLUDE:-}"
-  printf 'CLACTION_SNAPSHOT_INCLUDE=%q\n' "${CLACTION_SNAPSHOT_INCLUDE:-}"
-} > "$work/state.env"
+# What the command hook and the save step (snapshot-save.sh) need to know. No key: the save step
+# asks Claction for it itself.
+write_state() {
+  {
+    printf 'CLACTION_STATE_DIR=%q\n' "$work"
+    printf 'CLACTION_ORIGIN=%q\n' "$CLACTION_ORIGIN"
+    printf 'CLACTION_ORDER_ID=%q\n' "${CLACTION_ORDER_ID:-}"
+    printf 'CLACTION_SESSION_ID=%q\n' "$CLACTION_SESSION_ID"
+    printf 'CLACTION_BASE_SHA=%q\n' "$CLACTION_BASE_SHA"
+    printf 'CLACTION_SNAPSHOT_DIR=%q\n' "$CLACTION_SNAPSHOT_DIR"
+    printf 'CLACTION_SNAPSHOT_STORE=%q\n' "$snapshot_store"
+    printf 'CLACTION_SNAPSHOT_REPO=%q\n' "$shared_workspace"
+    printf 'CLACTION_SNAPSHOT_HOME=%q\n' "$HOME"
+    printf 'CLACTION_SNAPSHOT_MAX_MB=%q\n' "${CLACTION_SNAPSHOT_MAX_MB:-4096}"
+    printf 'CLACTION_SNAPSHOT_EXCLUDE=%q\n' "${CLACTION_SNAPSHOT_EXCLUDE:-}"
+    printf 'CLACTION_SNAPSHOT_INCLUDE=%q\n' "${CLACTION_SNAPSHOT_INCLUDE:-}"
+  } > "$work/state.env"
+}
+write_state
 session_repo="$shared_workspace"
-unset shared_workspace checkout_head
 
 # What Claude is told, in two places. The runner copies $HOME/.claude into each session's config
 # when it starts (its --host-config-dir: CLAUDE.md, skills/, settings), so both are written here,
@@ -530,9 +562,9 @@ steps of the repository rebuild those. Two lists decide which ignored files are 
 
 Before you tell the user that an ignored file will survive a pause, check it is on one of the lists.
 
-Be careful with secrets: a snapshot is not encrypted, and the repository workflows can read the
-cache it is stored in. Include a secret only when the user asked you to or said it is fine;
-otherwise leave it out and tell the user it will not come back.
+Be careful with secrets: a snapshot is stored encrypted, but the workflow of this repository runs on
+this machine with the session and can read it. Include a secret only when the user asked you to or
+said it is fine; otherwise leave it out and tell the user it will not come back.
 NOTE
   )
   add_skill "$note"
@@ -571,11 +603,49 @@ else
   rmdir "$HOME/.claude/skills" 2>/dev/null || true
 fi
 
-# The work order, now that nothing slow is left to do.
 : "${CLACTION_ORDER_ID:?CLACTION_ORDER_ID is required}"
 [[ -n "$oidc_request_url" && -n "$oidc_request_token" ]] || { log "no OIDC request to fetch the work order with: the job needs permissions: id-token: write"; exit 1; }
+
+# The snapshot key, before the work order: checking and decrypting a large snapshot is slow, and a
+# work order is only good for its lease. The snapshot Claction recorded is checked (digest, then tag)
+# and decrypted into $work/snapshot before the runner starts; the key is not passed on. Without the
+# key, this run saves nothing: snapshots off.
+if [[ -n "$CLACTION_SNAPSHOT_DIR" ]]; then
+  if ! key_reply=$(snapshot_key_reply "$oidc_request_url" "$oidc_request_token"); then
+    log "snapshots off: Claction did not give this run the session's snapshot key"
+    CLACTION_SNAPSHOT_DIR="" CLACTION_BASE_SHA="" snapshot_store=""
+    write_state
+    rm -f "$hooks_dir/command"
+  elif [[ -n "${CLACTION_SNAPSHOT_RUN_ID:-}" ]]; then
+    enc="$snapshot_store/snapshot.enc"
+    if [[ ! -f "$enc" ]]; then
+      log "snapshot: the workspace saved by run $CLACTION_SNAPSHOT_RUN_ID is not in storage (evicted, or its upload failed): starting without it"
+    else
+      rc=0
+      CLACTION_SNAPSHOT_KEY=$(jq -r .key <<<"$key_reply") CLACTION_SESSION_ID="$CLACTION_SESSION_ID" CLACTION_BASE_SHA="$CLACTION_BASE_SHA" \
+        CLACTION_SNAPSHOT_RUN_ID="$CLACTION_SNAPSHOT_RUN_ID" CLACTION_SNAPSHOT_DIGEST="$CLACTION_SNAPSHOT_DIGEST" \
+        node "$action_dir/seal.mjs" decrypt "$enc" "$work/snapshot.tar" || rc=$?
+      if [[ $rc -eq 0 ]]; then
+        # What a save writes at the top level and nothing else, before anything is extracted.
+        if node "$action_dir/tar-check.mjs" "$work/snapshot.tar" --only repo,home.tar,.claction-snapshot --no-symlinks; then
+          tar -xf "$work/snapshot.tar" -C "$CLACTION_SNAPSHOT_DIR" && log "snapshot: run $CLACTION_SNAPSHOT_RUN_ID's workspace checked and decrypted"
+        else
+          log "snapshot: run $CLACTION_SNAPSHOT_RUN_ID's workspace holds something a save never writes: starting without it"
+        fi
+      else
+        log "snapshot: the stored workspace is not the one run $CLACTION_SNAPSHOT_RUN_ID saved (exit $rc): starting without it"
+      fi
+      rm -f "$work/snapshot.tar"
+      unset rc
+    fi
+    unset enc
+  fi
+  unset key_reply
+fi
+
+# The work order, now that nothing slow is left to do.
 fetch_work_order "$oidc_request_url" "$oidc_request_token"
-unset oidc_request_url oidc_request_token
+unset oidc_request_url oidc_request_token shared_workspace checkout_head
 
 log "starting runner (HOME=$HOME)"
 # The save step only saves for a job that got this far: the session was claimed and is about to start here.
