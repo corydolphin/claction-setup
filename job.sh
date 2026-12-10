@@ -110,6 +110,10 @@ claim_phase() {
   # Nothing else is restored, so an older or forged copy in storage is never picked up.
   snapshot_run=$(jq -r '.session.snapshot.run_id // empty' <<<"$response" | tr -cd '0-9')
   snapshot_digest=$(jq -r '.session.snapshot.digest // empty' <<<"$response" | tr -cd 'a-f0-9')
+  # A later run that could not save: its local work is not in that snapshot (job.sh tells Claude).
+  local missed_run missed_reason
+  missed_run=$(jq -r '.session.snapshot_missed.run_id // empty' <<<"$response" | tr -cd '0-9')
+  missed_reason=$(jq -r '.session.snapshot_missed.reason // empty' <<<"$response" | tr -cd '[:print:]' | tr -d '`$\\' | cut -c1-300)
   [[ -n "$session_id" && -n "$base_sha" ]] || { log "Claction did not say which session this is"; exit 1; }
   case "${CLACTION_STORAGE:-}" in
     "") ;;
@@ -128,6 +132,8 @@ claim_phase() {
     printf 'CLACTION_SNAPSHOT_DIR=%q\n' "$snapshot_dir"
     printf 'CLACTION_SNAPSHOT_RUN_ID=%q\n' "$snapshot_run"
     printf 'CLACTION_SNAPSHOT_DIGEST=%q\n' "$snapshot_digest"
+    printf 'CLACTION_SNAPSHOT_MISSED_RUN=%q\n' "$missed_run"
+    printf 'CLACTION_SNAPSHOT_MISSED_REASON=%q\n' "$missed_reason"
     printf 'CLACTION_ORDER_ID=%q\n' "$CLACTION_ORDER_ID"
   } > "$work/claim.env"
 }
@@ -225,6 +231,10 @@ unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_RUNTIM
 # set win; only directories that exist are used.
 job_home="$HOME"
 export npm_config_cache="${npm_config_cache:-$job_home/.npm}"
+# Yarn 2+ keeps its download cache in its global folder (~/.yarn/berry) when a repository sets
+# enableGlobalCache, the default since Yarn 4: in the session's home folder that is gigabytes in
+# every snapshot. Outside it, like the other caches here.
+export YARN_GLOBAL_FOLDER="${YARN_GLOBAL_FOLDER:-$job_home/.yarn/berry}"
 [[ -d "$job_home/.cache" ]] && export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$job_home/.cache}"
 [[ -d "$job_home/.local/share/pnpm/store" ]] && export npm_config_store_dir="${npm_config_store_dir:-$job_home/.local/share/pnpm/store}"
 [[ -d "$job_home/go" ]] && export GOPATH="${GOPATH:-$job_home/go}"
@@ -270,6 +280,34 @@ if [[ "${CLACTION_SHARE_CHECKOUT:-true}" == true && -n "${GITHUB_REPOSITORY:-}" 
 fi
 unset workspace origin
 
+# A repository's own hooks folder: the job's setup steps point core.hooksPath at it in the
+# checkout's config (AGENTS.md-style `git config core.hooksPath .githooks`). The runner's git setup
+# (--configure-git) installs its own hooks through a global core.hooksPath; they add the
+# Co-authored-by trailer and then run only .git/hooks/<name>. So the repo's hooks (a pre-commit
+# formatter) are linked there, each a two-line script that runs the one in the folder, and the
+# local core.hooksPath is dropped: both run, the runner's first. A .git/hooks file already there wins.
+use_repo_hooks() { # <checkout>
+  local r="$1" hp gd h name n=0
+  hp=$(git -C "$r" config --local --get core.hooksPath 2>/dev/null) || return 0
+  hp="${hp%/}"
+  if [[ ! "$hp" =~ ^[A-Za-z0-9._/-]+$ || "$hp" == /* || "/$hp/" == */../* ]]; then log "$r: core.hooksPath $hp is not a folder in the checkout; leaving it"; return 0; fi
+  [[ -d "$r/$hp" ]] || return 0
+  gd=$(git -C "$r" rev-parse --absolute-git-dir)
+  mkdir -p "$gd/hooks"
+  for h in "$r/$hp"/*; do
+    name="${h##*/}"
+    [[ -f "$h" && -x "$h" && "$name" =~ ^[a-z][a-z-]*$ ]] || continue
+    [[ -e "$gd/hooks/$name" ]] && continue
+    # shellcheck disable=SC2016 # the hook expands it, not this script
+    printf '#!/bin/sh\n# Claction: runs this repository'"'"'s own %s hook (core.hooksPath %s).\nexec "$(git rev-parse --show-toplevel)/%s/%s" "$@"\n' "$name" "$hp" "$hp" "$name" > "$gd/hooks/$name"
+    chmod 755 "$gd/hooks/$name"
+    n=$((n + 1))
+  done
+  git -C "$r" config --local --unset-all core.hooksPath
+  log "$r: the repository's own hooks in $hp run from .git/hooks ($n linked), after the runner's"
+}
+if [[ -n "$shared_workspace" ]]; then use_repo_hooks "$shared_workspace"; fi
+
 # Session snapshots: restore the session's saved workspace in the runner's command hook, save it
 # after the runner exits (action.yml). Both only when this checkout is on the commit the session
 # starts from: a snapshot is a delta on that commit, so it is never applied to another one.
@@ -314,6 +352,7 @@ write_state() {
     printf 'CLACTION_SNAPSHOT_DIR=%q\n' "$CLACTION_SNAPSHOT_DIR"
     printf 'CLACTION_SNAPSHOT_STORE=%q\n' "$snapshot_store"
     printf 'CLACTION_SNAPSHOT_REPO=%q\n' "$shared_workspace"
+    printf 'CLACTION_SNAPSHOT_BASE_DIR=%q\n' "$base_dir"
     printf 'CLACTION_SNAPSHOT_HOME=%q\n' "$HOME"
     printf 'CLACTION_SNAPSHOT_MAX_MB=%q\n' "${CLACTION_SNAPSHOT_MAX_MB:-4096}"
     printf 'CLACTION_SNAPSHOT_EXCLUDE=%q\n' "${CLACTION_SNAPSHOT_EXCLUDE:-}"
@@ -354,15 +393,17 @@ if [[ "$snapshot_on" == true ]]; then
 This session runs on a temporary GitHub Actions runner. After ${CLACTION_IDLE_MIN:-2} minutes without
 a message from the user the runner is released, and their next message resumes the session on a
 fresh one. Claction then puts
-the repository back as you left it: the branch and HEAD, local commits, staged and unstaged
-changes, untracked files, stashes, and a merge, rebase or cherry-pick in progress. Your home folder
-comes back too.
+each repository back as you left it: the branch and HEAD, local branches and commits, staged and
+unstaged changes, untracked files, stashes, and a merge, rebase or cherry-pick in progress. That is
+${GITHUB_REPOSITORY:-this repository} (${shared_workspace}), every other repository of the session in
+${base_dir}/OWNER/NAME (also one added to the session later), and your home folder.
 
 What does not come back: files git ignores (dependencies, build output) are rebuilt by the setup
-steps from the commit this session started on, so after a resume reinstall dependencies if you
-changed them; and running processes, such as dev servers, need restarting. A saved workspace can
-also be lost (the cache can evict it), so push work worth keeping as usual. Do not commit
-work-in-progress just to save it.
+steps, for ${GITHUB_REPOSITORY:-this repository} only: other repositories of the session start with
+nothing installed. So after a resume reinstall dependencies where you need them. Running processes,
+such as dev servers, need restarting. A repository you clone yourself is not saved as one: push its
+work, or ask the user to add it to the session. A saved workspace can also be lost (the cache can
+evict it), so push work worth keeping as usual. Do not commit work-in-progress just to save it.
 NOTE
   )
 else
@@ -377,6 +418,42 @@ NOTE
   )
 fi
 add_note "$note"
+
+# Git hooks: the runner's global core.hooksPath (its Co-authored-by hook) runs a repository's
+# .git/hooks, and nothing else. use_repo_hooks above links the job's checkouts' own hooks; this is
+# for a repository whose instructions say to set core.hooksPath (AGENTS.md, CONTRIBUTING).
+note=$(cat <<'NOTE'
+## Git hooks (Claction runner)
+
+Git here runs the hooks in the .git/hooks folder of each repository, after the runner hooks (they add
+the Co-authored-by trailer). If a repository asks you to enable its hooks folder with
+`git config core.hooksPath <folder>`, do not: that turns the runner hooks off. Link each hook into
+.git/hooks instead: for each hook in that folder (say .githooks/pre-commit), write an executable
+.git/hooks/pre-commit with these two lines:
+
+    #!/bin/sh
+    exec "$(git rev-parse --show-toplevel)/.githooks/pre-commit" "$@"
+
+The checkouts this job set up already have theirs linked.
+NOTE
+)
+add_note "$note"
+
+# A resumed session's transcript still has the background tasks it started on the old runner, and
+# Claude Code can report on them after the resume; they ended with that runner.
+if [[ "${CLACTION_RESUMED:-false}" == true ]]; then
+  note=$(cat <<'NOTE'
+## Resumed on a new runner (Claction)
+
+This session was paused and resumed on a fresh machine. Background tasks, shells and processes it
+started before the pause ended with the old machine: a notice about one of them now (finished,
+failed, killed, output) is about the old machine, not this one. Do not wait for one, and do not tell
+the user it stopped because of something you did; start it again if it is still needed.
+NOTE
+  )
+  add_note "$note"
+fi
+unset note
 
 # Previews: `claction-preview open <port>` (preview.mjs), on PATH for the session, and a skill
 # section saying how to use it.
@@ -481,6 +558,19 @@ fi
 command_env CLACTION_IDLE_MIN "${CLACTION_IDLE_MIN:-2}"
 command_env CLACTION_RUNNER_STARTED "$started_at"
 command_env CLACTION_RUNNER_ENDS_AT "$ends_at"
+# In Claude's context from the start, not only in claction-session status: the stop comes in the
+# middle of whatever is running (Dec 9: every run of a long session ended mid-task at its cap).
+if [[ "$ends_at" =~ ^[0-9]+$ ]]; then
+  note=$(cat <<NOTE
+## Runner stop (Claction)
+
+This runner stops at $(date -u -d "@$ends_at" +%H:%M 2>/dev/null || date -u -r "$ends_at" +%H:%M) UTC, mid-task if need be. Finish or split long jobs
+before then, and push work worth keeping.
+NOTE
+  )
+  add_note "$note"
+  unset note
+fi
 if (( keep_max > 0 )); then
   hold_on=true
   keep_file="$work/keep-until"
@@ -627,7 +717,7 @@ if [[ -n "$CLACTION_SNAPSHOT_DIR" ]]; then
         node "$action_dir/seal.mjs" decrypt "$enc" "$work/snapshot.tar" || rc=$?
       if [[ $rc -eq 0 ]]; then
         # What a save writes at the top level and nothing else, before anything is extracted.
-        if node "$action_dir/tar-check.mjs" "$work/snapshot.tar" --only repo,home.tar,.claction-snapshot --no-symlinks; then
+        if node "$action_dir/tar-check.mjs" "$work/snapshot.tar" --only repo,repos,repos.txt,home.tar,.claction-snapshot --no-symlinks; then
           tar -xf "$work/snapshot.tar" -C "$CLACTION_SNAPSHOT_DIR" && log "snapshot: run $CLACTION_SNAPSHOT_RUN_ID's workspace checked and decrypted"
         else
           log "snapshot: run $CLACTION_SNAPSHOT_RUN_ID's workspace holds something a save never writes: starting without it"
@@ -642,6 +732,40 @@ if [[ -n "$CLACTION_SNAPSHOT_DIR" ]]; then
   fi
   unset key_reply
 fi
+
+# Work of this session that is not in what this run starts from: a later run that could not save
+# its workspace, or a saved workspace this run could not get back. Claude is told, so it checks
+# instead of assuming its local branches and files are there, and tells the user.
+if [[ "$snapshot_on" == true && "${CLACTION_RESUMED:-false}" == true ]]; then
+  lost=""
+  if [[ -n "${CLACTION_SNAPSHOT_MISSED_RUN:-}" ]]; then
+    lost="Run ${CLACTION_SNAPSHOT_MISSED_RUN} of this session could not save its workspace (${CLACTION_SNAPSHOT_MISSED_REASON:-no reason given})."
+    if [[ -n "${CLACTION_SNAPSHOT_RUN_ID:-}" ]]; then lost+=" This run starts from the workspace run ${CLACTION_SNAPSHOT_RUN_ID} saved, before it."; fi
+    log "snapshot: run $CLACTION_SNAPSHOT_MISSED_RUN could not save its workspace (${CLACTION_SNAPSHOT_MISSED_REASON:-no reason given}): what it did and did not push is gone"
+  fi
+  if [[ -n "${CLACTION_SNAPSHOT_RUN_ID:-}" && ! -f "$CLACTION_SNAPSHOT_DIR/.claction-snapshot" ]]; then
+    lost+="${lost:+ }The workspace run ${CLACTION_SNAPSHOT_RUN_ID} saved could not be restored (see the job log): this run starts from the pushed branch only."
+  fi
+  if [[ -n "$lost" ]]; then
+    note=$(cat <<NOTE
+## Some earlier work was not saved (Claction)
+
+$lost
+So local branches, commits, stashes and files from before this resume may be missing or older
+than you remember: check with git (branch, log, status) before relying on them, and tell the user
+what is missing. Work that was pushed is safe. From now on push work worth keeping.
+NOTE
+    )
+    add_note "$note"
+    unset note
+  fi
+  unset lost
+fi
+# The last save's size and the cap, for claction-session status.
+if [[ -f "${CLACTION_SNAPSHOT_DIR:-}/.claction-snapshot" ]]; then
+  command_env CLACTION_SNAPSHOT_LAST_MB "$(sed -n 's/^size_mb=//p' "$CLACTION_SNAPSHOT_DIR/.claction-snapshot" | head -n1 | tr -cd '0-9')"
+fi
+command_env CLACTION_SNAPSHOT_MAX_MB "${CLACTION_SNAPSHOT_MAX_MB:-4096}"
 
 # The work order, now that nothing slow is left to do.
 fetch_work_order "$oidc_request_url" "$oidc_request_token"

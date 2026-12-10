@@ -23,7 +23,12 @@
 #   DIR/repo/empty-dirs      empty folders (git doesn't track them)
 #   DIR/repo/branch-config   branch.* settings (upstreams), re-applied over the runner's .git/config
 #   DIR/repo/submodules/P/   the same, for each checked-out submodule at path P
+#   DIR/repos/OWNER/NAME/    the same, for each other repository of the session (the runner clones
+#                            them under CLACTION_SNAPSHOT_BASE_DIR), as a delta on that repository's
+#                            own base commit
+#   DIR/repos.txt            which repositories are under DIR/repos
 #   DIR/home.tar             the session's home folder, minus the runner's own files and caches
+#                            (HOME_OWN, HOME_CACHES)
 #   DIR/.claction-snapshot   the marker, written last
 #
 # Ignored files that aren't on the include list (node_modules, build output) are not saved: the
@@ -36,7 +41,9 @@
 #   - Restore never touches .git/config (the runner's remotes and credentials; only branch.* keys are
 #     re-applied) or the runner's own files in the home folder.
 #   - Restore consumes the marker: a run that dies before saving again leaves nothing older behind.
-#   - A snapshot over the size cap is not kept (the old one is gone too), never truncated.
+#   - Over the size cap, the git state always stays: the largest parts of the home folder are left out
+#     (largest first, and the log names them) until it fits. Only when the git state alone is over the
+#     cap is nothing kept (the old snapshot is gone too). A snapshot is never truncated.
 #
 # Environment:
 #   CLACTION_SNAPSHOT_REPO     the session's checkout (required)
@@ -46,6 +53,15 @@
 #   CLACTION_SNAPSHOT_MAX_MB   size cap for a save (4096)
 #   CLACTION_SNAPSHOT_EXCLUDE  paths or patterns to leave out, one per line or comma-separated
 #   CLACTION_SNAPSHOT_INCLUDE  ignored paths or globs in the checkout to keep anyway (.env, local.db)
+#   CLACTION_SNAPSHOT_BASE_DIR the runner's --base-dir: the other repositories of the session are
+#                              its OWNER/NAME folders (optional)
+#
+# Other repositories: the runner clones them on every run at whatever their default branch is then,
+# and a session can gain one at any time. Each gets a base commit of its own the first time a save
+# sees it (where its HEAD forks from its origin's default branch), kept in the snapshot and in the
+# clone (.git/claction-base) and reused by every later save, as the session's commit is for its own
+# checkout. A restore fetches that commit from origin when the new clone lacks it, then applies the
+# delta. One that can't be saved or restored is skipped with a log line: the rest still is.
 #
 # Exit status: 0 done; 3 over the size cap (save); 4 refused (restore: wrong session or commit,
 # unreadable marker, base commit missing); 5 no snapshot (restore); 2 bad usage; 1 a failure.
@@ -60,7 +76,8 @@ die() { log "$2"; exit "$1"; }
 
 mode="${1:-}"
 dir="${2:-}"
-[[ "$mode" == save || "$mode" == restore ]] && [[ -n "$dir" ]] || die 2 "usage: snapshot.sh save|restore DIR"
+case "$mode" in save | restore | _save_other | _restore_other) ;; *) mode="" ;; esac
+[[ -n "$mode" && -n "$dir" ]] || die 2 "usage: snapshot.sh save|restore DIR"
 repo="${CLACTION_SNAPSHOT_REPO:-}"
 home="${CLACTION_SNAPSHOT_HOME:-}"
 session="${CLACTION_SESSION_ID:-}"
@@ -77,6 +94,11 @@ dir=$(cd "$dir" && pwd)
 
 # The runner's own files in the home folder, and caches anything can rebuild.
 HOME_OWN=(./.claude ./.gitconfig ./.claction-preview ./.cache)
+# Package managers' download caches: the next install fills them again. Left out of a save only (a
+# snapshot that has them still restores). Yarn's global cache alone can be gigabytes (Dec 9: a
+# 4.3 GB home folder over the cap lost a run's branches).
+HOME_CACHES=(./.yarn/berry/cache ./.npm ./.pnpm-store ./.local/share/pnpm/store ./.bun/install/cache
+  ./.cargo/registry ./.cargo/git ./go/pkg/mod ./.gradle/caches ./.m2/repository ./.nuget/packages)
 # .git files that hold an in-progress operation (and info/, hooks/): saved as they are.
 GIT_STATE=(MERGE_HEAD MERGE_MSG MERGE_MODE MERGE_AUTOSTASH AUTO_MERGE CHERRY_PICK_HEAD REVERT_HEAD
   ORIG_HEAD REBASE_HEAD BISECT_LOG BISECT_START BISECT_EXPECTED_REV BISECT_NAMES BISECT_TERMS
@@ -107,7 +129,8 @@ drop_refs() { # <repo> <prefix>
   while read -r ref; do g -C "$1" update-ref -d "$ref"; done < <(g -C "$1" for-each-ref --format='%(refname)' "$2")
 }
 
-# Save one repository (the checkout, or a submodule) into <dst>, as a delta on <base>.
+# Save one repository (the checkout, a submodule, or another repository) into <dst>, as a delta on
+# <base>; with no base (another repository), as a delta on what its remote-tracking refs hold.
 save_repo() { # <repo> <dst> <base> <top: 1 for the checkout itself>
   local r="$1" dst="$2" b="$3" top="$4" e
   local gd; gd=$(g -C "$r" rev-parse --absolute-git-dir)
@@ -252,9 +275,38 @@ save_repo() { # <repo> <dst> <base> <top: 1 for the checkout itself>
   done < <(g -C "$r" ls-files -s)
 }
 
+# Remove the base commit's files that the runner's checkout of the session's branch left behind.
+# The job checks out the base commit; the runner then moves the checkout to the session's branch
+# without deleting files it no longer tracks (so the job's build output stays), and a restore's
+# read-tree only removes files the index it starts from tracks. So a file deleted on the branch
+# (the session merged main, which deleted it) is left as an untracked copy of the base commit's
+# version, and comes back after every pause. Only a file that is exactly that is removed: tracked in
+# the base commit, tracked by nothing now (index, and the saved working tree when given), not
+# ignored, and with the base commit's content.
+tidy_base() { # <repo> <base> [saved working tree]
+  local r="$1" b="$2" keep="${3:-}" f want have n=0
+  local index_files keep_files
+  index_files=$(g -C "$r" ls-files -z | tr '\0' '\n')
+  keep_files=""
+  if [[ -n "$keep" ]]; then keep_files=$(g -C "$r" ls-tree -r -z --name-only "$keep^{tree}" | tr '\0' '\n'); fi
+  while IFS= read -r f; do
+    [[ -n "$f" && -f "$r/$f" && ! -L "$r/$f" ]] || continue
+    if grep -qxF -- "$f" <<<"$index_files"; then continue; fi
+    if [[ -n "$keep_files" ]] && grep -qxF -- "$f" <<<"$keep_files"; then continue; fi
+    want=$(g -C "$r" rev-parse -q --verify "$b:$f" 2>/dev/null || true)
+    have=$(g -C "$r" hash-object -- "$f" 2>/dev/null || true)
+    [[ -n "$want" && "$want" == "$have" ]] || continue
+    rm -f -- "$r/$f"
+    rmdir -p -- "$(dirname "$r/$f")" 2>/dev/null || true
+    n=$((n + 1))
+  done < <(g -C "$r" ls-files -z --others --exclude-standard | tr '\0' '\n')
+  if (( n > 0 )); then log "removed $n file(s) the base commit has but the session's branch deleted (left behind by the checkout)"; fi
+  return 0
+}
+
 # Put one repository back from <src>. The runner has reset it to the base commit.
-restore_repo() { # <repo> <src>
-  local r="$1" src="$2" k v
+restore_repo() { # <repo> <src> [other: 1 for another repository]
+  local r="$1" src="$2" other="${3:-0}" k v
   local b="" head_ref="" head_sha="" index_mode="" index="" worktree=""
   while IFS='=' read -r k v; do
     case "$k" in
@@ -264,12 +316,14 @@ restore_repo() { # <repo> <src>
   done < "$src/meta"
   local gd; gd=$(g -C "$r" rev-parse --absolute-git-dir)
 
+  local s ref
   # LFS objects first, so the checkout below finds them locally (smudge).
   untar_some "$src/lfs.tar" "$gd"
   g -C "$r" fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules "$src/repo.bundle" '+refs/*:refs/claction-restore/*'
 
-  local s ref
   while read -r s ref; do
+    # Another repository's remote-tracking refs: the fresh clone's are newer than the saved ones.
+    if [[ "$other" == 1 && "$ref" == refs/remotes/* ]] && g -C "$r" rev-parse -q --verify "$ref" >/dev/null; then continue; fi
     if g -C "$r" cat-file -e "$s" 2>/dev/null; then g -C "$r" update-ref "$ref" "$s"; else log "skipping $ref: ${s:0:10} isn't here"; fi
   done < "$src/refs.txt"
   if [[ -n "$head_ref" ]]; then
@@ -292,6 +346,7 @@ restore_repo() { # <repo> <src>
   if [[ "$index_mode" == tree ]]; then g -C "$r" read-tree "$index^{tree}"; fi
   untar_some "$src/git-state.tar" "$gd" # the raw index, merge/rebase state, info/, hooks/
   g -C "$r" update-index -q --refresh >/dev/null 2>&1 || true
+  if [[ "$other" != 1 ]]; then tidy_base "$r" "$b" "$worktree"; fi
 
   # Stashes, oldest first, with their messages.
   if [[ -s "$src/stash.txt" ]]; then
@@ -348,9 +403,52 @@ safe_relpath() {
   [[ "$1" != /* && "/$1/" != */../* && "/$1/" != */.git/* ]]
 }
 
+# Other repositories (see the header): OWNER/NAME, and where each is on this runner.
+base_dir="${CLACTION_SNAPSHOT_BASE_DIR:-}"
+other_name_ok() { # <OWNER/NAME>: two plain path segments, neither . nor ..
+  local o="${1%%/*}" n="${1#*/}"
+  [[ "$1" == */* && "$n" != */* && "$o" =~ ^[A-Za-z0-9_.-]+$ && "$n" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
+  [[ "$o" != . && "$o" != .. && "$n" != . && "$n" != .. ]]
+}
+# Each other repository with a checkout here, as OWNER/NAME<tab>folder. Never the session's own checkout.
+other_repos() {
+  local top name d seen=""
+  top=$(cd "$repo" 2>/dev/null && pwd -P) || top=""
+  {
+    if [[ -n "$base_dir" && -d "$base_dir" ]]; then
+      for d in "$base_dir"/*/*/; do
+        if [[ -e "$d.git" ]]; then d="${d%/}"; printf '%s\n' "${d#"$base_dir"/}"; fi
+      done
+    fi
+  } | while IFS= read -r name; do
+    other_name_ok "$name" || continue
+    case "$name" in _*) continue ;; esac # the runner's own folders (_sessions)
+    case $'\n'"$seen"$'\n' in *$'\n'"$name"$'\n'*) continue ;; esac
+    seen+="$name"$'\n'
+    d="$base_dir/$name"
+    [[ -e "$d/.git" ]] || continue
+    if [[ "$(cd "$d" && pwd -P)" == "$top" ]]; then continue; fi
+    printf '%s\t%s\n' "$name" "$d"
+  done
+}
+
 marker="$dir/$MARKER"
 marker_value() { sed -n "s/^$1=//p" "$marker" | head -n1; }
 size_mb() { local kb; kb=$(du -sk "$1" | cut -f1); echo $(( (kb + 1023) / 1024 )); }
+# The home folder archive's parts, largest first, as bytes<tab>part (bytes as stored in the archive): a part is a top-level entry, or
+# one level deeper in a top-level folder that starts with a dot (.yarn/berry, .local/share), where
+# the large things are. <home.tar> <how many; 0: all>
+home_largest() {
+  tar -tvf "$1" | awk '
+    $1 !~ /^d/ {
+      p = $6; for (i = 7; i <= NF; i++) p = p " " $i
+      n = split(p, s, "/")
+      key = s[1] "/" s[2] # ./name: a file at the top, or what a folder holds
+      if (s[2] ~ /^\./ && n > 3) key = key "/" s[3]
+      t[key] += int(($3 + 511) / 512) * 512 + 512 # as tar stores it: a header, then 512-byte blocks
+    }
+    END { for (k in t) printf "%d\t%s\n", t[k], k }' | sort -t$'\t' -k1,1nr | { if [[ "$2" -gt 0 ]]; then head -n "$2"; else cat; fi; }
+}
 
 case "$mode" in
 save)
@@ -358,18 +456,62 @@ save)
   mkdir -p "$home"
   # First, so that nothing short of a finished save leaves a snapshot that looks complete.
   rm -f "$marker"
-  rm -rf "${dir:?}/repo" "$dir/home.tar"
+  rm -rf "${dir:?}/repo" "$dir/repos" "$dir/repos.txt" "$dir/home.tar"
 
   save_repo "$repo" "$dir/repo" "$base" 1
+  # Each in its own process: one that fails is left out, and the rest of the save goes on.
+  : > "$dir/repos.txt"
+  while IFS=$'\t' read -r name folder; do
+    if bash "${BASH_SOURCE[0]}" _save_other "$dir" "$name" "$folder"; then
+      printf '%s\n' "$name" >> "$dir/repos.txt"
+      log "saved $name too ($folder)"
+    else
+      rm -rf "${dir:?}/repos/$name"
+      log "could not save $name ($folder): its unpushed work is not in this snapshot"
+    fi
+  done < <(other_repos)
   home_ex=()
-  for e in "${HOME_OWN[@]}" ${EXCLUDES[@]+"${EXCLUDES[@]}"}; do home_ex+=("--exclude=$e"); done
+  for e in "${HOME_OWN[@]}" "${HOME_CACHES[@]}" ${EXCLUDES[@]+"${EXCLUDES[@]}"}; do home_ex+=("--exclude=$e"); done
   tar -cf "$dir/home.tar" "${home_ex[@]}" -C "$home" .
 
+  # What each part weighs, so a big snapshot says where its size is.
+  git_mb=$(size_mb "$dir/repo")
+  sizes="checkout ${git_mb} MB"
+  while IFS= read -r name; do
+    if [[ -n "$name" ]]; then o_mb=$(size_mb "$dir/repos/$name"); git_mb=$((git_mb + o_mb)); sizes+=", $name ${o_mb} MB"; fi
+  done < "$dir/repos.txt"
+  home_mb=$(size_mb "$dir/home.tar")
+  sizes+=", home folder ${home_mb} MB"
+  if (( home_mb >= 256 )); then sizes+=" (largest: $(home_largest "$dir/home.tar" 5 | awk -F'\t' '{ printf "%s%s %d MB", (NR > 1 ? ", " : ""), $2, ($1 + 1048575) / 1048576 }'))"; fi
+  log "sizes: $sizes"
+
   mb=$(size_mb "$dir")
+  dropped=""
   if (( mb > max_mb )); then
-    # The old snapshot is gone too (the marker was removed above).
-    rm -rf "${dir:?}/repo" "$dir/home.tar"
-    die 3 "workspace is ${mb} MB, over snapshot-max-mb (${max_mb}): not saved. Leave large files out with snapshot-exclude"
+    if (( git_mb >= max_mb )); then
+      # The git state alone is over the cap: nothing is kept, and the old snapshot is gone too (the
+      # marker was removed above).
+      rm -rf "${dir:?}/repo" "$dir/repos" "$dir/repos.txt" "$dir/home.tar"
+      die 3 "workspace is ${mb} MB, over snapshot-max-mb (${max_mb}), and its git state alone is ${git_mb} MB: not saved. Leave large untracked files out with snapshot-exclude"
+    fi
+    # Keep the git state (branches, commits, edits: what can't be rebuilt), and leave the home
+    # folder's largest parts out, largest first, until the rest fits.
+    room=$(( (max_mb - git_mb) * 1048576 ))
+    total=$(home_largest "$dir/home.tar" 0 | awk -F'\t' '{ t += $1 } END { print t + 0 }')
+    drop_ex=()
+    while IFS=$'\t' read -r bytes part; do
+      (( total + 65536 > room )) || break # the folders' headers and the archive's end
+      drop_ex+=("--exclude=$part")
+      dropped+="${dropped:+, }${part#./} $(( (bytes + 1048575) / 1048576 )) MB"
+      total=$((total - bytes))
+    done < <(home_largest "$dir/home.tar" 0)
+    tar -cf "$dir/home.tar" "${home_ex[@]}" ${drop_ex[@]+"${drop_ex[@]}"} -C "$home" .
+    mb=$(size_mb "$dir")
+    if (( mb > max_mb )); then
+      rm -rf "${dir:?}/repo" "$dir/repos" "$dir/repos.txt" "$dir/home.tar"
+      die 3 "workspace is ${mb} MB, over snapshot-max-mb (${max_mb}) even without its home folder's largest parts: not saved. Leave large files out with snapshot-exclude"
+    fi
+    log "over snapshot-max-mb (${max_mb}): saved the git state, and left these out of the home folder: $dropped"
   fi
   # Last. Written beside the marker and renamed, so a half-written marker can't exist either.
   {
@@ -377,14 +519,50 @@ save)
     echo "session=$session"
     echo "base_sha=$base"
     echo "size_mb=$mb"
+    echo "max_mb=$max_mb"
+    echo "home_dropped=$dropped"
     echo "saved_at=$(date +%s)"
   } > "$marker.tmp"
   mv "$marker.tmp" "$marker"
   log "saved ${mb} MB for session $session (on ${base:0:10}) in ${SECONDS}s"
   ;;
 
+_save_other) # <dir> <OWNER/NAME> <folder>
+  r="$4"
+  gd=$(g -C "$r" rev-parse --absolute-git-dir)
+  # Its base commit: the one this session pinned for it (a restore leaves it in the clone), else where
+  # its HEAD forks from its origin's default branch. It must be a commit this clone has.
+  b=$(head -c 64 "$gd/claction-base" 2>/dev/null | tr -cd '0-9a-f' || true)
+  if [[ -z "$b" ]] || ! g -C "$r" cat-file -e "$b^{commit}" 2>/dev/null; then
+    b=""
+    up=$(g -C "$r" rev-parse -q --verify refs/remotes/origin/HEAD || g -C "$r" for-each-ref --count=1 --format='%(objectname)' refs/remotes/ || true)
+    head_sha=$(g -C "$r" rev-parse -q --verify HEAD || true)
+    if [[ -n "$up" && -n "$head_sha" ]]; then b=$(g -C "$r" merge-base "$head_sha" "$up" || true); fi
+    [[ -n "$b" ]] || b="$up"
+  fi
+  [[ -n "$b" ]] || die 1 "$3 has no commit from its origin to save it on"
+  save_repo "$r" "$dir/repos/$3" "$b" 0
+  printf '%s\n' "$b" > "$gd/claction-base"
+  ;;
+
+_restore_other) # <dir> <OWNER/NAME> <folder>
+  r="$4"
+  b=$(sed -n 's/^base=//p' "$dir/repos/$3/meta" | head -n1)
+  [[ "$b" =~ ^[0-9a-f]{40,64}$ ]] || die 4 "refused: $3 has no base commit"
+  if ! g -C "$r" cat-file -e "$b^{commit}" 2>/dev/null; then
+    # The runner cloned a newer commit, or shallow: get the one this session's work is on.
+    depth=(); if [[ "$(g -C "$r" rev-parse --is-shallow-repository)" == true ]]; then depth=(--depth=1); fi
+    g -C "$r" fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules ${depth[@]+"${depth[@]}"} origin "$b"
+  fi
+  restore_repo "$r" "$dir/repos/$3" 1
+  printf '%s\n' "$b" > "$(g -C "$r" rev-parse --absolute-git-dir)/claction-base"
+  ;;
+
 restore)
-  [[ -f "$marker" ]] || die 5 "none saved for this session"
+  if [[ ! -f "$marker" ]]; then
+    if [[ -e "$repo/.git" ]] && g -C "$repo" cat-file -e "$base^{commit}" 2>/dev/null; then tidy_base "$repo" "$base"; fi
+    die 5 "none saved for this session"
+  fi
   [[ "$(marker_value version)" == "$VERSION" ]] || die 4 "refused: unreadable snapshot (version $(marker_value version))"
   [[ "$(marker_value session)" == "$session" ]] || die 4 "refused: this snapshot belongs to another session"
   [[ "$(marker_value base_sha)" == "$base" ]] ||
@@ -395,10 +573,35 @@ restore)
   check_repo "$dir/repo" || die 4 "refused: the snapshot holds something restore never writes"
   never=$(IFS=,; echo "${HOME_OWN[*]}")
   tar_check "$dir/home.tar" --never "$never" || die 4 "refused: the snapshot holds something restore never writes"
+  others=()
+  if [[ -f "$dir/repos.txt" ]]; then
+    while IFS= read -r name; do
+      [[ -n "$name" ]] || continue
+      other_name_ok "$name" || die 4 "refused: \"$name\" is not a repository name"
+      [[ -f "$dir/repos/$name/meta" ]] || die 4 "refused: snapshot files for $name are missing"
+      check_repo "$dir/repos/$name" || die 4 "refused: the snapshot holds something restore never writes"
+      grep -qE '^base=[0-9a-f]{40,64}$' "$dir/repos/$name/meta" || die 4 "refused: $name has no base commit"
+      others+=("$name")
+    done < "$dir/repos.txt"
+  fi
 
   restore_repo "$repo" "$dir/repo"
+  # Each in its own process: one that can't be restored (not on this runner, or its origin doesn't
+  # have the commits its work builds on) is skipped, and the session starts anyway.
+  for name in ${others[@]+"${others[@]}"}; do
+    folder="$base_dir/$name"
+    if [[ -z "$base_dir" || ! -e "$folder/.git" ]]; then
+      log "$name isn't checked out on this runner: its saved work is not restored"
+    elif bash "${BASH_SOURCE[0]}" _restore_other "$dir" "$name" "$folder"; then
+      log "restored $name too ($folder)"
+    else
+      log "could not restore $name ($folder): it is as the runner checked it out"
+    fi
+  done
   mkdir -p "$home"
   tar -xf "$dir/home.tar" -C "$home"
+  dropped=$(marker_value home_dropped)
+  if [[ -n "$dropped" ]]; then log "this snapshot was over the size cap when saved, so these were left out of the home folder: $dropped"; fi
   # Consumed: see the header. A later save writes a new marker.
   rm -f "$marker"
   log "restored session $session (saved on ${base:0:10}) in ${SECONDS}s"

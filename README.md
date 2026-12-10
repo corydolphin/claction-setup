@@ -60,7 +60,7 @@ jobs:
 `order-id` and `claction-origin` are required, and both come from the dispatch. Every other input is described, with its default, in
 [action.yml](action.yml): how long a session stays on a runner (`idle-minutes`, `max-minutes`,
 `keep-awake-max-minutes`), what Claude may do about its own session (`session-control`), and where
-and what a snapshot saves (`storage`, `snapshot-*`).
+and where and what a snapshot saves (`storage`, `snapshot-*`).
 
 ## Notes
 
@@ -70,7 +70,11 @@ and what a snapshot saves (`storage`, `snapshot-*`).
   account; commits are authored as Claude and signed by Anthropic. CI tokens are cleared before
   the session starts, and a job token left in the checkout's git config is removed.
 - The session works in the job's checkout (`share-checkout`): the runner fetches the session's
-  branch into it, so dependencies installed by earlier steps are already there.
+  branch into it, so dependencies installed by earlier steps are already there. Other repositories
+  of a session are cloned by the runner and saved in snapshots too, but start with nothing installed.
+- A repository's own hooks folder, set with `git config core.hooksPath <folder>` in an earlier step,
+  is linked into `.git/hooks`, so its hooks run after the runner's (which add the Co-authored-by
+  trailer and run only `.git/hooks`).
 - Runners are released when the user goes idle, so Claude is told to commit and push its branch
   at the end of every turn; unpushed work doesn't survive a release.
 - If the job is cancelled, the session is parked, not lost: the user's next message resumes it on a

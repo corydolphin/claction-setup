@@ -63,8 +63,10 @@ inputs:
     default: actions-cache
   snapshot-max-mb:
     description: >-
-      Largest snapshot to keep (what the session changed, plus its home folder). A bigger one is not
-      saved, and the session resumes from its pushed commits only.
+      Largest snapshot to keep (what the session changed, plus its home folder). Over it, the home
+      folder's largest parts are left out first, and the git state is always kept; only when the
+      git state alone is bigger is nothing saved, and the session resumes from its pushed commits.
+      Package managers' download caches in the home folder are never saved.
     default: "4096"
   snapshot-exclude:
     description: >-

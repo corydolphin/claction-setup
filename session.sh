@@ -31,7 +31,8 @@
 # for status: CLACTION_RUNNER_STARTED, CLACTION_RUNNER_ENDS_AT (epoch seconds), CLACTION_IDLE_MIN,
 # CLACTION_KEEP_FILE (keep-awake's deadline file), CLACTION_RESUMED, and the repository owner's
 # CLACTION_SNAPSHOT_INCLUDE and CLACTION_SNAPSHOT_EXCLUDE, shown so Claude knows what is saved
-# already, and so include can refuse what the owner leaves out.
+# already, and so include can refuse what the owner leaves out; CLACTION_SNAPSHOT_MAX_MB (the size
+# cap) and CLACTION_SNAPSHOT_LAST_MB (the size of the workspace this run started from), if known.
 # Exit codes: 0 done, 2 usage, 1 could not do it (no runner, path refused).
 set -euo pipefail
 
@@ -113,9 +114,15 @@ case "${1:-}" in
     if [[ "$kd" =~ ^[0-9]+$ ]] && (( kd > nowt )); then echo "Keep-awake: until $(hhmmss "$kd")."; else echo "Keep-awake: not asked for."; fi
     if [[ "${CLACTION_SNAPSHOT_ON:-false}" == true ]]; then
       n=0; [[ -f "$list" ]] && n=$(grep -c . "$list" || true)
-      echo "Snapshot: on. Git state and your home folder are saved; $n ignored file(s) added with claction-session include."
+      echo "Snapshot: on. Git state (this repository and the other repositories of the session) and your home folder are saved; $n ignored file(s) added with claction-session include."
       echo "  The repository always saves these ignored files (snapshot-include): $(listed "${CLACTION_SNAPSHOT_INCLUDE:-}")"
       echo "  and never saves (snapshot-exclude): $(listed "${CLACTION_SNAPSHOT_EXCLUDE:-}")"
+      # The cap, what the last save weighed, and the home folder now (package caches are never saved).
+      cap="${CLACTION_SNAPSHOT_MAX_MB:-}"; last="${CLACTION_SNAPSHOT_LAST_MB:-}"
+      if [[ "$cap" =~ ^[0-9]+$ ]]; then
+        home_mb=$(du -sm --exclude="$HOME/.cache" --exclude="$HOME/.claude" --exclude="$HOME/.yarn/berry/cache" --exclude="$HOME/.npm" "$HOME" 2>/dev/null | cut -f1 || true)
+        echo "  Size cap: $cap MB.$([[ "$last" =~ ^[0-9]+$ ]] && echo " The workspace this run started from was $last MB.")$([[ "$home_mb" =~ ^[0-9]+$ ]] && echo " Your home folder is about $home_mb MB now.") Over the cap, the largest parts of the home folder are left out first; git state is kept."
+      fi
     else
       echo "Snapshot: off. Anything not pushed is gone when the session pauses."
     fi

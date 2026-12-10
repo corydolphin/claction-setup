@@ -11,7 +11,10 @@
 #     none to restore (`none`). A restore that failed half-way is left alone.
 #   - Claction gives this run the session's key, and accepts its report. It refuses a run that no
 #     longer holds the session (a newer run was dispatched), so a late save never replaces a newer one.
-# A failed save never fails the job (the session itself already ran).
+# A failed save never fails the job (the session itself already ran). When this run started the
+# session but its save failed (too big, a broken restore, encryption), it tells Claction why
+# (phase "snapshot-failed"), so the next run tells Claude this run's local work is not in what it
+# restores (job.sh).
 #
 # The plaintext is saved into CLACTION_SNAPSHOT_DIR (private to the job) and removed once
 # encrypted; only CLACTION_SNAPSHOT_STORE/snapshot.enc is left for storage (specs/06-security-model.md).
@@ -36,17 +39,12 @@ set +a
 [[ -n "${CLACTION_SNAPSHOT_DIR:-}" && -n "${CLACTION_SNAPSHOT_STORE:-}" ]] || skip "snapshots are off for this session"
 [[ -n "${CLACTION_BASE_SHA:-}" ]] || skip "the session has no base commit, or the checkout is not on it"
 
-restore=$(cat "$state/restore-result" 2>/dev/null || echo unknown)
-case "$restore" in
-  restored | none) ;;
-  *) skip "the earlier snapshot did not come back ($restore)" ;;
-esac
 [[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" && -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]] || skip "no OIDC request to ask Claction for the session's key with (permissions: id-token: write)"
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 plain="$CLACTION_SNAPSHOT_DIR"
 store="$CLACTION_SNAPSHOT_STORE"
-cleanup() { rm -rf "${plain:?}" "$state/snapshot.tar" "$store/snapshot.enc.new"; }
+cleanup() { rm -rf "${plain:?}" "$state/snapshot.tar" "$state/save.log" "$store/snapshot.enc.new"; }
 trap cleanup EXIT
 
 # Ask Claction, with this run's OIDC token. <phase> [digest]
@@ -55,22 +53,39 @@ ask() {
   oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${CLACTION_OIDC_AUDIENCE:-claction}" | jq -r .value) || return 1
   [[ -n "$oidc" && "$oidc" != null ]] || return 1
   [[ -n "${GITHUB_ACTIONS:-}" ]] && echo "::add-mask::$oidc" >&3
-  body=$(jq -nc --arg o "$CLACTION_ORDER_ID" --arg p "$1" --arg d "${2:-}" '{order_id: $o, phase: $p} + (if $d == "" then {} else {digest: $d} end)')
+  body=$(jq -nc --arg o "$CLACTION_ORDER_ID" --arg p "$1" --arg d "${2:-}" '{order_id: $o, phase: $p} + (if $d == "" then {} elif $p == "snapshot-failed" then {reason: $d} else {digest: $d} end)')
   curl -sS --fail-with-body -X POST "$CLACTION_ORIGIN/runner/work-order" -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" -d "$body"
 }
 
+# Not saved, and this run's work is lost: tell Claction why (best effort), then skip. <reason>
+fail() {
+  ask snapshot-failed "$1" >/dev/null 2>&1 || log "could not tell Claction that this run's save failed"
+  skip "$1"
+}
+
+restore=$(cat "$state/restore-result" 2>/dev/null || echo unknown)
+case "$restore" in
+  restored | none) ;;
+  *) fail "the earlier snapshot did not come back ($restore)" ;;
+esac
+
 rc=0
 rm -rf "${plain:?}"
-bash "${CLACTION_SNAPSHOT_SCRIPT:-$script_dir/snapshot.sh}" save "$plain" || rc=$?
-[[ $rc -eq 0 ]] || skip "save failed (exit $rc)"
+# Its log goes to the job's log once it ends, and its last line is the reason a failed save gives.
+bash "${CLACTION_SNAPSHOT_SCRIPT:-$script_dir/snapshot.sh}" save "$plain" 2>"$state/save.log" || rc=$?
+cat "$state/save.log" >&2
+if [[ $rc -ne 0 ]]; then
+  why=$(grep -v '^\[claction\] snapshot: sizes:' "$state/save.log" 2>/dev/null | tail -n1 | sed 's/^\[claction\] snapshot: //')
+  fail "save failed (exit $rc)${why:+: $why}"
+fi
 
 key_reply=$(ask snapshot-key) || skip "Claction did not give this run the session's key (a newer run may hold the session)"
 run_id=$(jq -r '.run_id // empty' <<<"$key_reply" | tr -cd '0-9')
 [[ -n "$run_id" ]] || skip "Claction's reply did not name this run"
-tar -cf "$state/snapshot.tar" -C "$plain" . || skip "could not pack the snapshot"
+tar -cf "$state/snapshot.tar" -C "$plain" . || fail "could not pack the snapshot"
 mkdir -p "$store"
 digest=$(CLACTION_SNAPSHOT_KEY=$(jq -r .key <<<"$key_reply") CLACTION_SNAPSHOT_RUN_ID="$run_id" \
-  node "$script_dir/seal.mjs" encrypt "$state/snapshot.tar" "$store/snapshot.enc.new") || skip "encrypting failed"
+  node "$script_dir/seal.mjs" encrypt "$state/snapshot.tar" "$store/snapshot.enc.new") || fail "encrypting failed"
 unset key_reply
 
 ask snapshot-saved "$digest" >/dev/null || skip "Claction did not accept the snapshot (a newer run may hold the session)"
