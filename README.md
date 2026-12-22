@@ -8,7 +8,7 @@ dispatches `.github/workflows/claction.yml` in that repository with a work order
 address. This action
 installs Claude Code, proves which run it is with a GitHub OIDC token to get the session's work
 order, and runs the session on the runner. Your code and conversation go between the runner and
-Anthropic, never through Claction. No secrets are stored in your repository.
+Anthropic, never through Claction. It needs no secrets stored in your repository.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/how-it-works-dark.svg">
@@ -60,7 +60,7 @@ jobs:
 `order-id` and `claction-origin` are required, and both come from the dispatch. Every other input is described, with its default, in
 [action.yml](action.yml): how long a session stays on a runner (`idle-minutes`, `max-minutes`,
 `keep-awake-max-minutes`), what Claude may do about its own session (`session-control`), and where
-and where and what a snapshot saves (`storage`, `snapshot-*`).
+and what a snapshot saves (`storage`, `snapshot-*`).
 
 ## Notes
 
@@ -158,6 +158,32 @@ the job could. Treat this workflow like any workflow that runs a teammate's code
   repository or environment secrets to this job that you wouldn't hand to the session.
 - Put setup steps that need secrets (private registries, for example) before this action, and
   prefer short-lived credentials there.
+- Secrets a user stores in their Claction vault for this repository are for the sessions they start. They
+  are not set for your setup steps, but code in those steps, or run by the session, could get at them.
+- `vault-key` is the one secret meant for this action. The action clears it before Claude starts, but on a
+  runner with `sudo` a session could still dig it out of the job's memory. By itself it opens nothing: the
+  logins it protects come only from Claction, and only to their owner's sessions.
+
+## Your own key for logins (optional)
+
+Users can save a command-line tool's sign-in to their Claction vault. With a key of your own, the runner
+encrypts those logins before Claction gets them, so what Claction stores can't be read without it. Someone
+who manages your org's Actions secrets runs this once:
+
+```bash
+openssl rand -base64 32 | gh secret set CLACTION_VAULT_KEY --org YOUR_ORG --visibility all
+```
+
+For a personal account, or private repositories on GitHub's free plan, set it on each repository with
+`--repo OWNER/REPOSITORY` instead. The Claction step passes it on (new setup pull requests include this line):
+
+```yaml
+        with:
+          vault-key: ${{ secrets.CLACTION_VAULT_KEY }}
+```
+
+Without the secret, logins still work, encrypted by Claction alone. If the key is lost or replaced, users sign
+in to their tools again.
 
 ## License
 

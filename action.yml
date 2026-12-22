@@ -80,6 +80,12 @@ inputs:
       A snapshot is stored encrypted, but anything that runs in this workflow can read it while a
       session runs: think before listing secrets.
     default: ""
+  vault-key:
+    description: >-
+      Optional. A key of your own, from an Actions secret: with it, the tool logins a user saves in their
+      Claction vault are encrypted on the runner first, so Claction stores what only your runners can
+      read. Make one with `openssl rand -base64 32`. See the README.
+    default: ""
 
 runs:
   using: composite
@@ -136,6 +142,7 @@ runs:
         CLACTION_SNAPSHOT_MAX_MB: ${{ inputs.snapshot-max-mb }}
         CLACTION_SNAPSHOT_EXCLUDE: ${{ inputs.snapshot-exclude }}
         CLACTION_SNAPSHOT_INCLUDE: ${{ inputs.snapshot-include }}
+        CLACTION_VAULT_KEY: ${{ inputs.vault-key }}
         # Outside the job script's temp dir, so later steps can save or inspect the workspace.
         CLACTION_RUNNER_HOME: ${{ runner.temp }}/claction-home
         CLACTION_BASE_DIR: ${{ runner.temp }}/claction-workspace
@@ -159,7 +166,7 @@ runs:
         path: ${{ steps.claim.outputs.snapshot-dir }}
         key: claction-snapshot-${{ steps.claim.outputs.session-id }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-    - name: Remove the work order
+    - name: Remove the work order and the user's secrets
       if: always()
       shell: bash
-      run: rm -f "${{ runner.temp }}/claction-state/work-order"
+      run: rm -rf "${{ runner.temp }}/claction-state/private"

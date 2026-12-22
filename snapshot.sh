@@ -53,6 +53,8 @@
 #   CLACTION_SNAPSHOT_MAX_MB   size cap for a save (4096)
 #   CLACTION_SNAPSHOT_EXCLUDE  paths or patterns to leave out, one per line or comma-separated
 #   CLACTION_SNAPSHOT_INCLUDE  ignored paths or globs in the checkout to keep anyway (.env, local.db)
+#   CLACTION_STATE_DIR         job.sh's state: its vault-files lists files in the home folder that are logins
+#                              from the user's vault (vault.sh), never saved here (optional)
 #   CLACTION_SNAPSHOT_BASE_DIR the runner's --base-dir: the other repositories of the session are
 #                              its OWNER/NAME folders (optional)
 #
@@ -472,6 +474,10 @@ save)
   done < <(other_repos)
   home_ex=()
   for e in "${HOME_OWN[@]}" "${HOME_CACHES[@]}" ${EXCLUDES[@]+"${EXCLUDES[@]}"}; do home_ex+=("--exclude=$e"); done
+  # A login in use when the runner stopped: the vault has it, and a copy here would soon be a stale one.
+  if [[ -f "${CLACTION_STATE_DIR:-}/vault-files" ]]; then
+    while IFS= read -r e; do if [[ -n "$e" ]]; then home_ex+=("--exclude=./$e"); fi; done < "$CLACTION_STATE_DIR/vault-files"
+  fi
   tar -cf "$dir/home.tar" "${home_ex[@]}" -C "$home" .
 
   # What each part weighs, so a big snapshot says where its size is.

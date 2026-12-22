@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The runner's command hook (job.sh installs a one-line wrapper for it in the hooks dir): it
-# starts Claude Code for the session, and before that restores the session's saved workspace.
+# starts Claude Code for the session, and before that restores the session's saved workspace and
+# exports the session creator's own variables ($CLACTION_STATE_DIR/private/variables, from job.sh).
 # The runner has by now cloned or reset the checkout, and Claude has not started, so this is
 # the one moment a restore can't race with either (spec §5, "Session snapshots").
 #
@@ -38,6 +39,17 @@ if [[ -n "${CLACTION_STATE_DIR:-}" && -n "${CLACTION_SNAPSHOT_DIR:-}" && ! -e "$
     echo "[claction] restoring the saved workspace failed (exit $rc); not starting the session on a half-restored checkout" >&2
     exit 1
   fi
+fi
+
+# The variables of the session's creator (specs/07-user-secrets.md): NAME=value entries, each ended by a
+# NUL. After the restore, so nothing of theirs is in the restore's environment. Claction has already
+# left out names that would steer the session (vault.ts), this loop's own among them.
+variables="${CLACTION_STATE_DIR:-}/private/variables"
+if [[ -n "${CLACTION_STATE_DIR:-}" && -f "$variables" ]]; then
+  while IFS= read -r -d '' _claction_entry; do
+    if [[ "${_claction_entry%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then export "${_claction_entry?}"; fi
+  done < "$variables"
+  unset _claction_entry
 fi
 
 exec "${CLAUDE_RUNNER_CLAUDE_BIN:-claude}" "$@"
