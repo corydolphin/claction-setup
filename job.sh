@@ -30,6 +30,13 @@
 #           before Claction gets them: vault-seal.mjs)
 # Extra arguments are passed to `claude self-hosted-runner`.
 #
+# In a sandbox (docs/archil.md) there is no GitHub run to prove: Claction gives each start of the
+# runner a token of its own, in the file CLACTION_SANDBOX_TOKEN_FILE, and this script sends that
+# wherever it would send the run's OIDC token. CLACTION_ORDER_ID is then the start's number. The
+# sandbox is the session's own machine and is paused, not thrown away: there are no snapshots, no
+# session cap unless CLACTION_MAX_MIN is set, and Claude is told so. CLACTION_REPO_DIR names the
+# session's checkout, already where the runner keeps it, so that its own git hooks are linked.
+#
 # Phases (CLACTION_PHASE): the action runs `claim` and `run` as separate steps, so that steps
 # which need to know the session (restoring its snapshot from the cache) can run between them;
 # unset, one process does both (e2e, and anyone running the script directly).
@@ -47,6 +54,9 @@
 set -euo pipefail
 
 phase="${CLACTION_PHASE:-all}"
+sandbox_token_file="${CLACTION_SANDBOX_TOKEN_FILE:-}"
+# How Claude is told where it runs.
+if [[ -n "$sandbox_token_file" ]]; then host_name="sandbox"; else host_name="GitHub Actions runner"; fi
 case "$phase" in claim | run | all) ;; *) echo "[claction] unknown CLACTION_PHASE $phase" >&2; exit 2 ;; esac
 : "${CLACTION_ORIGIN:?CLACTION_ORIGIN is required}"
 
@@ -76,12 +86,13 @@ claim_phase() {
     *) log "unknown storage '${CLACTION_STORAGE}': only actions-cache is supported"; exit 1 ;;
   esac
   : "${CLACTION_ORDER_ID:?CLACTION_ORDER_ID is required}"
-  : "${ACTIONS_ID_TOKEN_REQUEST_URL:?no OIDC request URL: the job needs permissions: id-token: write}"
-  : "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?no OIDC request token: the job needs permissions: id-token: write}"
-
-  log "requesting OIDC token"
+  if [[ -z "$sandbox_token_file" ]]; then
+    : "${ACTIONS_ID_TOKEN_REQUEST_URL:?no OIDC request URL: the job needs permissions: id-token: write}"
+    : "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?no OIDC request token: the job needs permissions: id-token: write}"
+    log "requesting OIDC token"
+  fi
   local oidc
-  oidc=$(oidc_token "$ACTIONS_ID_TOKEN_REQUEST_URL" "$ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+  oidc=$(run_token "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}")
   mask "$oidc"
 
   # The published action carries a VERSION file (scripts/publish-action.sh); a copy in a repo doesn't.
@@ -117,7 +128,8 @@ claim_phase() {
   local missed_run missed_reason
   missed_run=$(jq -r '.session.snapshot_missed.run_id // empty' <<<"$response" | tr -cd '0-9')
   missed_reason=$(jq -r '.session.snapshot_missed.reason // empty' <<<"$response" | tr -cd '[:print:]' | tr -d '`$\\' | cut -c1-300)
-  [[ -n "$session_id" && -n "$base_sha" ]] || { log "Claction did not say which session this is"; exit 1; }
+  # A sandbox has no base commit: nothing is restored onto it.
+  [[ -n "$session_id" && ( -n "$base_sha" || -n "$sandbox_token_file" ) ]] || { log "Claction did not say which session this is"; exit 1; }
   case "${CLACTION_STORAGE:-}" in
     "") ;;
     actions-cache) snapshot_dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/claction-snapshot" ;;
@@ -150,6 +162,19 @@ oidc_token() {
   printf '%s' "$token"
 }
 
+# Print what proves to Claction which run this is: the run's GitHub OIDC token or, in a sandbox,
+# the token Claction gave this start. The caller masks it. <oidc request url> <oidc request token>
+run_token() {
+  if [[ -n "$sandbox_token_file" ]]; then
+    local token
+    token=$(tr -d '[:space:]' < "$sandbox_token_file")
+    [[ -n "$token" ]] || { log "no token in $sandbox_token_file"; exit 1; }
+    printf '%s' "$token"
+  else
+    oidc_token "$1" "$2"
+  fi
+}
+
 # Print the reply to the "snapshot-key" phase ({key, run_id, snapshot}), or fail. Only the run
 # Claction dispatched for the session gets it, while no newer run has been. <oidc request url> <oidc request token>
 snapshot_key_reply() {
@@ -172,7 +197,7 @@ fetch_work_order() {
   body="$private/work-order.reply"
   while :; do
     # A fresh token each time: one does not outlive a long wait.
-    oidc=$(oidc_token "$1" "$2")
+    oidc=$(run_token "$1" "$2")
     mask "$oidc"
     status=$(curl -sS -o "$body" -w '%{http_code}' -X POST "$CLACTION_ORIGIN/runner/work-order" \
       -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" \
@@ -313,6 +338,8 @@ use_repo_hooks() { # <checkout>
   log "$r: the repository's own hooks in $hp run from .git/hooks ($n linked), after the runner's"
 }
 if [[ -n "$shared_workspace" ]]; then use_repo_hooks "$shared_workspace"; fi
+# A sandbox's checkout is already where the runner keeps it: nothing to share, only its hooks.
+if [[ -z "$shared_workspace" && -d "${CLACTION_REPO_DIR:-}/.git" ]]; then use_repo_hooks "$(cd "$CLACTION_REPO_DIR" && pwd -P)"; fi
 
 # Run by the runner in place of starting Claude directly (command-hook.sh): restores the snapshot,
 # exports the creator's secrets, then starts Claude.
@@ -419,7 +446,17 @@ skill_commands=()
 skill_asks=()
 add_skill() { printf '%s\n\n' "$1" >> "$skill_dir/body.md"; }
 # No apostrophes in these notes: macOS bash 3.2 misreads one in a heredoc inside $(...).
-if [[ "$snapshot_on" == true ]]; then
+if [[ -n "$sandbox_token_file" ]]; then
+  note=$(cat <<NOTE
+## Saving work (Claction sandbox)
+
+This session runs in a sandbox of its own. After ${CLACTION_IDLE_MIN:-2} minutes without a message
+from the user the sandbox is paused, and their next message resumes it as it was: files, the home
+folder and running processes. A sandbox nobody uses for two weeks is deleted, so push work worth
+keeping as usual. Do not commit work-in-progress just to save it.
+NOTE
+  )
+elif [[ "$snapshot_on" == true ]]; then
   note=$(cat <<NOTE
 ## Saving work (Claction runner)
 
@@ -490,6 +527,11 @@ unset note
 
 # Previews: `claction-preview open <port>` (preview.mjs), on PATH for the session, and a skill
 # section saying how to use it.
+# A sandbox's image may lack node, which claction-preview is written in: then it has no previews.
+if [[ -n "$preview_token" && -n "$sandbox_token_file" ]] && ! command -v node > /dev/null; then
+  log "no node in this sandbox: claction-preview is not set up"
+  preview_token=""
+fi
 if [[ -n "$preview_token" ]]; then
   preview_dir="$HOME/.claction-preview"
   mkdir -p "$preview_dir/bin"
@@ -518,10 +560,24 @@ returned a server error, or Claction refused someone without access to the repos
 does, fix what you can (start the app again), tell the user, and start the watch again.
 NOTE
 )
+  if [[ -n "$sandbox_token_file" ]]; then
+    note=${note/A preview belongs to this session: if the session pauses and later resumes on a new runner, the
+URL stays the same (it shows a \"paused\" page meanwhile) once you start the app and reopen the port./A preview belongs to this session and stays open while its sandbox is paused: the app is paused with
+it, and someone opening the URL wakes the sandbox (about half a minute) without waking this session.}
+  fi
   add_skill "$note"
   skill_commands+=("claction-preview")
   skill_asks+=("to share, open or preview an app running here")
-  if [[ -n "$earlier_previews" ]]; then
+  if [[ -n "$earlier_previews" && -n "$sandbox_token_file" ]]; then
+    # The sandbox was paused with the app, the preview's proxy and its tunnel in it.
+    note=$(printf '%s\n\n%s\n%s\n%s\n' \
+      "## Previews this session has open (Claction)" \
+      "These previews were opened earlier in this sandbox and are still open: the sandbox is paused and" \
+      "resumed with its processes, and someone opening a URL wakes it without waking this session. If the" \
+      "app behind one has stopped, start it again; \`claction-preview open <port>\` only for a port not listed:")
+    note+=$'\n'"$earlier_previews"
+    add_note "$note"
+  elif [[ -n "$earlier_previews" ]]; then
     note=$(printf '%s\n\n%s\n%s\n%s\n' \
       "## Previews this session had open (Claction)" \
       "This session was resumed on a fresh runner. Before the pause it had these previews open, and the" \
@@ -533,7 +589,8 @@ NOTE
   unset note
   # When the session ends on this runner, detach its tunnel right away (the URL then shows a
   # "paused" page linking to the session) instead of waiting for the cron sweeper.
-  add_post_session "$(printf '%q suspend' "$preview_dir/bin/claction-preview")"
+  # Not in a sandbox: its tunnel stays, so that a viewer's request can wake it (control plane src/preview.ts).
+  [[ -n "$sandbox_token_file" ]] || add_post_session "$(printf '%q suspend' "$preview_dir/bin/claction-preview")"
 fi
 unset preview_token earlier_previews
 
@@ -581,8 +638,11 @@ keep_file=""
 # job's timeout, whichever comes first (claction-keep-awake and claction-session tell Claude).
 started_at=$(date +%s)
 ends_at="${retire_at:-}"
-if [[ "${CLACTION_MAX_MIN:-10}" =~ ^[0-9]+$ ]]; then
-  cap_at=$(( started_at + ${CLACTION_MAX_MIN:-10} * 60 ))
+# A sandbox has no job timeout to beat, so no cap unless one is set.
+max_min="${CLACTION_MAX_MIN:-}"
+if [[ -z "$max_min" && -z "$sandbox_token_file" ]]; then max_min=10; fi
+if [[ "$max_min" =~ ^[0-9]+$ ]]; then
+  cap_at=$(( started_at + max_min * 60 ))
   if [[ -z "$ends_at" ]] || (( cap_at < ends_at )); then ends_at="$cap_at"; fi
 fi
 command_env CLACTION_IDLE_MIN "${CLACTION_IDLE_MIN:-2}"
@@ -609,6 +669,22 @@ if (( keep_max > 0 )); then
   command_env CLACTION_HOLD_FILE "$hold_file"
   command_env CLACTION_KEEP_MAX_MIN "$keep_max"
   add_command claction-keep-awake keep-awake.sh
+  if [[ -n "$sandbox_token_file" ]]; then
+    note=$(cat <<NOTE
+## Staying awake: claction-keep-awake
+
+After ${CLACTION_IDLE_MIN:-2} minutes without a message from the user, this sandbox is paused, and
+their next message resumes it. Background tasks you started with the Bash tool hold it while they
+run; other processes (nohup, a dev server started inside a command) do not: they freeze with the
+sandbox and carry on when it resumes.
+
+If the user wants the session to stay awake longer (they will be back later, a long job must keep
+running), run \`claction-keep-awake <minutes>\`, up to $keep_max minutes from now.
+\`claction-keep-awake\` says what is in force; \`claction-keep-awake off\` undoes it. Only do this
+when the user asks or clearly needs it: a running sandbox costs them more than a paused one.
+NOTE
+    )
+  else
   note=$(cat <<NOTE
 ## Staying on the runner: claction-keep-awake
 
@@ -624,6 +700,7 @@ undoes it. Only do this when the user asks or clearly needs it: a kept runner co
 GitHub Actions minutes.
 NOTE
   )
+  fi
   add_skill "$note"
   skill_commands+=("claction-keep-awake")
   skill_asks+=("to keep the session awake, or says they will be back later")
@@ -694,7 +771,7 @@ NOTE
 fi
 
 : "${CLACTION_ORDER_ID:?CLACTION_ORDER_ID is required}"
-[[ -n "$oidc_request_url" && -n "$oidc_request_token" ]] || { log "no OIDC request to fetch the work order with: the job needs permissions: id-token: write"; exit 1; }
+[[ -n "$sandbox_token_file" || ( -n "$oidc_request_url" && -n "$oidc_request_token" ) ]] || { log "no OIDC request to fetch the work order with: the job needs permissions: id-token: write"; exit 1; }
 
 # The secrets of whoever started the session that they allow in this repository
 # (specs/07-user-secrets.md): some for the command hook to export, some that the session asks for
@@ -714,7 +791,7 @@ load_vault() {
   fi
   for try in 1 2 3; do
     (( try == 1 )) || sleep "${CLACTION_VAULT_RETRY_SEC:-3}"
-    oidc=$(oidc_token "$oidc_request_url" "$oidc_request_token") || return 1
+    oidc=$(run_token "$oidc_request_url" "$oidc_request_token") || return 1
     mask "$oidc"
     status=$(curl -sS -m 15 -o "$reply" -w '%{http_code}' -X POST "$CLACTION_ORIGIN/runner/work-order" \
       -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" \
@@ -813,10 +890,14 @@ if (( ${#skill_commands[@]} > 0 )); then
   {
     # One line of plain YAML: nothing here or in skill_asks may contain a colon followed by a space.
     printf -- '---\nname: claction\n'
-    printf 'description: How to manage this session and its GitHub Actions runner with the claction commands (%s). Load it before running one, and whenever the user asks %s.\n' \
-      "$(printf '%s, ' "${skill_commands[@]}" | sed 's/, $//')" "$(printf '%s; ' "${skill_asks[@]}" | sed 's/; $//')"
+    printf 'description: How to manage this session and its %s with the claction commands (%s). Load it before running one, and whenever the user asks %s.\n' \
+      "$host_name" "$(printf '%s, ' "${skill_commands[@]}" | sed 's/, $//')" "$(printf '%s; ' "${skill_asks[@]}" | sed 's/; $//')"
     printf -- '---\n\n# Claction: looking after this session\n\n'
-    printf 'This session runs on a temporary GitHub Actions runner that Claction started. These commands are on\n'
+    if [[ -n "$sandbox_token_file" ]]; then
+      printf 'This session runs in a sandbox of its own that Claction started. These commands are on\n'
+    else
+      printf 'This session runs on a temporary GitHub Actions runner that Claction started. These commands are on\n'
+    fi
     printf 'your PATH. Each section says when to use one and what it costs the user.\n\n'
     cat "$skill_dir/body.md"
   } > "$skill_dir/SKILL.md"
@@ -934,7 +1015,7 @@ exec "${CLAUDE_BIN:-claude}" self-hosted-runner \
   --configure-git \
   --push-outcome-on-release \
   --release-idle-session-min "${CLACTION_IDLE_MIN:-2}" \
-  --kill-session-after-min "${CLACTION_MAX_MIN:-10}" \
+  ${max_min:+--kill-session-after-min "$max_min"} \
   --startup-timeout-min "${CLACTION_STARTUP_MIN:-5}" \
   --defer-shutdown-max-min "${CLACTION_DEFER_SHUTDOWN_MIN:-0.05}" \
   ${runner_extra[@]+"${runner_extra[@]}"} \
