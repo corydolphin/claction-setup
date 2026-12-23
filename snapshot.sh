@@ -5,6 +5,9 @@
 #
 #   snapshot.sh save DIR      record the session's workspace in DIR
 #   snapshot.sh restore DIR   put it back from DIR
+#   snapshot.sh note-branches DIR
+#                             (the runner's post-session hook, job.sh) note each repository's branches,
+#                             which the runner is about to delete some of; DIR is not used
 #
 # Every run of a session starts from the same base commit, so a snapshot only records what the
 # session changed on top of it (a git delta), never the repository itself:
@@ -78,8 +81,8 @@ die() { log "$2"; exit "$1"; }
 
 mode="${1:-}"
 dir="${2:-}"
-case "$mode" in save | restore | _save_other | _restore_other) ;; *) mode="" ;; esac
-[[ -n "$mode" && -n "$dir" ]] || die 2 "usage: snapshot.sh save|restore DIR"
+case "$mode" in save | restore | note-branches | _save_other | _restore_other) ;; *) mode="" ;; esac
+[[ -n "$mode" && -n "$dir" ]] || die 2 "usage: snapshot.sh save|restore|note-branches DIR"
 repo="${CLACTION_SNAPSHOT_REPO:-}"
 home="${CLACTION_SNAPSHOT_HOME:-}"
 session="${CLACTION_SESSION_ID:-}"
@@ -131,6 +134,52 @@ drop_refs() { # <repo> <prefix>
   while read -r ref; do g -C "$1" update-ref -d "$ref"; done < <(g -C "$1" for-each-ref --format='%(refname)' "$2")
 }
 
+# When the runner releases a session it detaches HEAD and deletes the session's branch in each
+# repository (Claude Code 2.1.332), after its post-session hook and before the save step. It pushes the
+# branch first only if the job has credentials for that, which ours has not, so commits only on that
+# branch would be lost. note_branches runs in the hook; put_back_branches undoes the deletion.
+BRANCH_NOTE=claction-branches
+note_branches() { # <repo>
+  local r="$1" gd; gd=$(g -C "$r" rev-parse --absolute-git-dir)
+  {
+    printf 'head %s\n' "$(g -C "$r" symbolic-ref -q HEAD || true)"
+    g -C "$r" for-each-ref --format='branch %(objectname) %(refname)' refs/heads/
+    g -C "$r" config --local --get-regexp '^branch\.' | sed 's/^/config /' || true
+  } > "$gd/$BRANCH_NOTE.tmp"
+  mv "$gd/$BRANCH_NOTE.tmp" "$gd/$BRANCH_NOTE"
+}
+# The session could have written the note: it only ever adds branches that are missing, at commits that
+# are here, with their branch.* settings.
+put_back_branches() { # <repo>
+  local r="$1" gd kind a b on="" n=0 back=$'\n'
+  gd=$(g -C "$r" rev-parse --absolute-git-dir)
+  [[ -f "$gd/$BRANCH_NOTE" ]] || return 0
+  while read -r kind a b; do
+    case "$kind" in
+      head) on="$a" ;;
+      branch)
+        [[ "$b" == refs/heads/* && "$a" =~ ^[0-9a-f]{40,64}$ ]] && g check-ref-format "$b" || continue
+        if g -C "$r" rev-parse -q --verify "$b" >/dev/null || ! g -C "$r" cat-file -e "$a^{commit}" 2>/dev/null; then continue; fi
+        g -C "$r" update-ref "$b" "$a" || continue
+        back+="${b#refs/heads/}"$'\n'
+        n=$((n + 1))
+        ;;
+      config)
+        # Only a branch put back above: git deletes a branch's settings with it.
+        [[ "$a" =~ ^branch\.(.+)\.[^.]+$ && "$back" == *$'\n'"${BASH_REMATCH[1]}"$'\n'* ]] || continue
+        g -C "$r" config --local --replace-all "$a" "$b" || true
+        ;;
+    esac
+  done < "$gd/$BRANCH_NOTE"
+  rm -f "$gd/$BRANCH_NOTE"
+  # HEAD was on a branch, and is now detached at that branch's commit: the runner did that.
+  if [[ "$on" == refs/heads/* ]] && ! g -C "$r" symbolic-ref -q HEAD >/dev/null &&
+    [[ "$(g -C "$r" rev-parse -q --verify "$on" || true)" == "$(g -C "$r" rev-parse -q --verify HEAD || true)" ]]; then
+    g -C "$r" symbolic-ref HEAD "$on"
+  fi
+  if (( n > 0 )); then log "put back $n branch(es) the runner deleted in $r when it released the session"; fi
+}
+
 # Save one repository (the checkout, a submodule, or another repository) into <dst>, as a delta on
 # <base>; with no base (another repository), as a delta on what its remote-tracking refs hold.
 save_repo() { # <repo> <dst> <base> <top: 1 for the checkout itself>
@@ -138,6 +187,7 @@ save_repo() { # <repo> <dst> <base> <top: 1 for the checkout itself>
   local gd; gd=$(g -C "$r" rev-parse --absolute-git-dir)
   mkdir -p "$dst"
   if ! g -C "$r" cat-file -e "$b^{commit}" 2>/dev/null; then log "the base commit ${b:0:10} is not in $r"; return 1; fi
+  put_back_branches "$r"
 
   local head_ref head_sha
   head_ref=$(g -C "$r" symbolic-ref -q HEAD || true)
@@ -331,10 +381,9 @@ restore_repo() { # <repo> <src> [other: 1 for another repository]
   if [[ -n "$head_ref" ]]; then
     g -C "$r" symbolic-ref HEAD "$head_ref"
   elif [[ -n "$head_sha" ]]; then
-    # A HEAD saved detached is not always one the session detached. When the runner releases a
-    # session it pushes the session's branch and deletes the local one (--push-outcome-on-release),
-    # so the save step, which runs after it, finds HEAD detached at that branch's tip. On the
-    # resume the runner fetches the branch and checks it out again. So when this checkout is on a
+    # A HEAD saved detached is not always one the session detached: without a note of the branches (a
+    # snapshot from before v3.2.2, or a hook that did not run) the save found it as the runner left it.
+    # If the branch had been pushed, the runner has checked it out again. So when this checkout is on a
     # branch at the very commit HEAD was saved at, the session was on that branch: leave it there.
     local on
     on=$(g -C "$r" symbolic-ref -q HEAD || true)
@@ -453,6 +502,14 @@ home_largest() {
 }
 
 case "$mode" in
+note-branches)
+  if [[ -e "$repo/.git" ]]; then note_branches "$repo"; fi
+  while IFS=$'\t' read -r name folder; do
+    # A subshell, so one broken clone doesn't stop the rest.
+    (note_branches "$folder") || log "could not note the branches of $name"
+  done < <(other_repos)
+  ;;
+
 save)
   [[ -d "$repo" ]] || die 2 "no checkout at $repo to save"
   mkdir -p "$home"

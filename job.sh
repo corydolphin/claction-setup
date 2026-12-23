@@ -321,6 +321,15 @@ install_command_hook() {
   chmod 755 "$hooks_dir/command"
 }
 
+# Add a command to the hook the runner runs when the session ends here (its post-session hook).
+add_post_session() {
+  if [[ ! -e "$hooks_dir/post-session" ]]; then
+    printf '#!/usr/bin/env bash\n' > "$hooks_dir/post-session"
+    chmod 755 "$hooks_dir/post-session"
+  fi
+  printf '%s || true\n' "$1" >> "$hooks_dir/post-session"
+}
+
 # Session snapshots: restore the session's saved workspace in the runner's command hook, save it
 # after the runner exits (action.yml). Both only when this checkout is on the commit the session
 # starts from: a snapshot is a delta on that commit, so it is never applied to another one.
@@ -346,6 +355,10 @@ if [[ "$snapshot_on" == true ]]; then
   rm -rf "$CLACTION_SNAPSHOT_DIR"
   mkdir -p "$CLACTION_SNAPSHOT_DIR"
   install_command_hook
+  # The runner deletes the session's branch right after this hook, before the save step (snapshot.sh).
+  # First in the hook, which has a time limit. Values, not state.env: the session could have rewritten that.
+  add_post_session "$(printf 'env CLACTION_SNAPSHOT_REPO=%q CLACTION_SNAPSHOT_HOME=%q CLACTION_SESSION_ID=%q CLACTION_BASE_SHA=%q CLACTION_SNAPSHOT_BASE_DIR=%q bash %q note-branches %q' \
+    "$shared_workspace" "$HOME" "$CLACTION_SESSION_ID" "$CLACTION_BASE_SHA" "$base_dir" "$action_dir/snapshot.sh" "$work")"
 else
   CLACTION_SNAPSHOT_DIR=""
   CLACTION_BASE_SHA=""
@@ -520,8 +533,7 @@ NOTE
   unset note
   # When the session ends on this runner, detach its tunnel right away (the URL then shows a
   # "paused" page linking to the session) instead of waiting for the cron sweeper.
-  printf '#!/usr/bin/env bash\n%q suspend || true\n' "$preview_dir/bin/claction-preview" > "$hooks_dir/post-session"
-  chmod 755 "$hooks_dir/post-session"
+  add_post_session "$(printf '%q suspend' "$preview_dir/bin/claction-preview")"
 fi
 unset preview_token earlier_previews
 
