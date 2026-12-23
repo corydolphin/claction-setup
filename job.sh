@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runner job: trade this run's GitHub OIDC token for the session's work order,
-# then run one Claude Code self-hosted runner with it (spec §5, §9).
+# then run one Claude Code self-hosted runner with it (specs/04-inside-the-job.md).
 #
 # The core of the claction setup action (action.yml). Runs inside the dispatched
 # GitHub Actions job (which needs `id-token: write`) or under the e2e fake GitHub,
@@ -103,7 +103,7 @@ claim_phase() {
   preview_token=$(jq -r '.preview_token // empty' <<<"$response")
   [[ -n "$preview_token" ]] && mask "$preview_token"
 
-  # The session: where its saved workspace belongs (spec §5, "Session branch"). base_sha is the
+  # The session: where its saved workspace belongs (specs/02-session-loop.md). base_sha is the
   # commit every run of it starts from.
   local session_id base_sha resumed snapshot_dir="" snapshot_run snapshot_digest
   session_id=$(jq -r '.session.id // empty' <<<"$response" | tr -cd 'A-Za-z0-9_-')
@@ -220,7 +220,7 @@ earlier_previews=$(jq -r '(.previews // [])[] | "- port \(.port): \(.url)"' "$wo
 # shellcheck disable=SC1091
 source "$work/claim.env"
 
-# Claude can use any credential the session can read: clear the job's (spec §5). The OIDC request
+# Claude can use any credential the session can read: clear the job's (specs/04-inside-the-job.md). The OIDC request
 # is kept in two shell variables (not exported, so no child process gets them) for the one call
 # left to make with it, fetch_work_order; they go when this process becomes the runner.
 oidc_request_url="${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
@@ -252,7 +252,7 @@ runner_extra=()
 hooks_dir="$work/hooks"
 mkdir -p "$hooks_dir"
 
-# Own HOME and git config, so the runner's git setup can't touch the job's (spec §5).
+# Own HOME and git config, so the runner's git setup can't touch the job's (specs/04-inside-the-job.md).
 export HOME="${CLACTION_RUNNER_HOME:-$work/home}"
 mkdir -p "$HOME"
 export GIT_CONFIG_GLOBAL="$HOME/.gitconfig"
@@ -351,24 +351,33 @@ else
   CLACTION_BASE_SHA=""
   snapshot_store=""
 fi
-# What the command hook and the save step (snapshot-save.sh) need to know. No key: the save step
-# asks Claction for it itself.
+# What the command hook and the save step (snapshot-save.sh) need to know, as two files. state.env is
+# shell, sourced by the command hook before Claude starts. save-state is data (NAME=value, each ended
+# by a NUL) for the save step, which runs after the session, could have been rewritten by it, and so
+# is never evaluated. No key: the save step asks Claction for it itself.
 write_state() {
-  {
-    printf 'CLACTION_STATE_DIR=%q\n' "$work"
-    printf 'CLACTION_ORIGIN=%q\n' "$CLACTION_ORIGIN"
-    printf 'CLACTION_ORDER_ID=%q\n' "${CLACTION_ORDER_ID:-}"
-    printf 'CLACTION_SESSION_ID=%q\n' "$CLACTION_SESSION_ID"
-    printf 'CLACTION_BASE_SHA=%q\n' "$CLACTION_BASE_SHA"
-    printf 'CLACTION_SNAPSHOT_DIR=%q\n' "$CLACTION_SNAPSHOT_DIR"
-    printf 'CLACTION_SNAPSHOT_STORE=%q\n' "$snapshot_store"
-    printf 'CLACTION_SNAPSHOT_REPO=%q\n' "$shared_workspace"
-    printf 'CLACTION_SNAPSHOT_BASE_DIR=%q\n' "$base_dir"
-    printf 'CLACTION_SNAPSHOT_HOME=%q\n' "$HOME"
-    printf 'CLACTION_SNAPSHOT_MAX_MB=%q\n' "${CLACTION_SNAPSHOT_MAX_MB:-4096}"
-    printf 'CLACTION_SNAPSHOT_EXCLUDE=%q\n' "${CLACTION_SNAPSHOT_EXCLUDE:-}"
-    printf 'CLACTION_SNAPSHOT_INCLUDE=%q\n' "${CLACTION_SNAPSHOT_INCLUDE:-}"
-  } > "$work/state.env"
+  local vars=(
+    CLACTION_STATE_DIR "$work"
+    CLACTION_ORIGIN "$CLACTION_ORIGIN"
+    CLACTION_ORDER_ID "${CLACTION_ORDER_ID:-}"
+    CLACTION_SESSION_ID "$CLACTION_SESSION_ID"
+    CLACTION_BASE_SHA "$CLACTION_BASE_SHA"
+    CLACTION_SNAPSHOT_DIR "$CLACTION_SNAPSHOT_DIR"
+    CLACTION_SNAPSHOT_STORE "$snapshot_store"
+    CLACTION_SNAPSHOT_REPO "$shared_workspace"
+    CLACTION_SNAPSHOT_BASE_DIR "$base_dir"
+    CLACTION_SNAPSHOT_HOME "$HOME"
+    CLACTION_SNAPSHOT_MAX_MB "${CLACTION_SNAPSHOT_MAX_MB:-4096}"
+    CLACTION_SNAPSHOT_EXCLUDE "${CLACTION_SNAPSHOT_EXCLUDE:-}"
+    CLACTION_SNAPSHOT_INCLUDE "${CLACTION_SNAPSHOT_INCLUDE:-}"
+  )
+  local i
+  : > "$work/state.env"
+  : > "$work/save-state"
+  for ((i = 0; i < ${#vars[@]}; i += 2)); do
+    printf '%s=%q\n' "${vars[i]}" "${vars[i + 1]}" >> "$work/state.env"
+    printf '%s=%s\0' "${vars[i]}" "${vars[i + 1]}" >> "$work/save-state"
+  done
 }
 write_state
 session_repo="$shared_workspace"
@@ -701,7 +710,6 @@ load_vault() {
     # Unreachable, busy or failing: worth another try. A refusal is not.
     case "$status" in 000 | 429 | 5??) ;; *) break ;; esac
   done
-  [[ "$status" == 400 ]] && return 0 # A Claction from before the vault.
   [[ "$status" == 200 ]] || return 1
   jq -e '(.variables | arrays) and (.on_demand // [] | arrays)' "$reply" >/dev/null 2>&1 || return 1
   if jq -e '.variables | length > 0' "$reply" >/dev/null; then

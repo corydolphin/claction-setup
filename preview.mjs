@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// claction-preview: share a web server running on this runner (spec §4, §5).
+// claction-preview: share a web server running on this runner (specs/05-tenancy-onboarding-previews.md).
 //
 //   claction-preview open <port>   prints an HTTPS URL for localhost:<port>
 //   claction-preview close         ends this session's previews (their URLs stop working)

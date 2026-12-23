@@ -19,8 +19,10 @@
 # The plaintext is saved into CLACTION_SNAPSHOT_DIR (private to the job) and removed once
 # encrypted; only CLACTION_SNAPSHOT_STORE/snapshot.enc is left for storage (specs/06-security-model.md).
 #
-# Environment: CLACTION_STATE_DIR (job.sh's state; holds state.env, started, restore-result), and
-# the job's OIDC request (ACTIONS_ID_TOKEN_REQUEST_URL, ACTIONS_ID_TOKEN_REQUEST_TOKEN).
+# Environment, from the action and never from a file the session could have rewritten:
+# CLACTION_STATE_DIR (job.sh's state; holds save-state, started, restore-result), CLACTION_ORIGIN and
+# CLACTION_ORDER_ID (where the job's OIDC token goes, and for which order), and the job's OIDC request
+# (ACTIONS_ID_TOKEN_REQUEST_URL, ACTIONS_ID_TOKEN_REQUEST_TOKEN).
 set -uo pipefail
 # The job's own stdout, for workflow commands: ask's stdout is its reply, read by $(...).
 exec 3>&1
@@ -30,12 +32,19 @@ log() { echo "[claction] snapshot: $*" >&2; }
 out() { [[ -n "${GITHUB_OUTPUT:-}" ]] && echo "saved=$1" >> "$GITHUB_OUTPUT"; return 0; }
 skip() { log "not saving: $1"; out false; exit 0; }
 
-[[ -f "$state/state.env" ]] || skip "this job did not get as far as claiming the session"
+[[ -f "$state/save-state" ]] || skip "this job did not get as far as claiming the session"
 [[ -f "$state/started" ]] || skip "this job did not start the session"
-set -a # snapshot.sh reads these from its environment
-# shellcheck disable=SC1091
-source "$state/state.env"
-set +a
+: "${CLACTION_ORIGIN:?CLACTION_ORIGIN is required}" "${CLACTION_ORDER_ID:?CLACTION_ORDER_ID is required}"
+# Read as data, never evaluated: the session ran as this user and could have written anything here.
+# Only the names snapshot.sh and this script use; exported because snapshot.sh reads its environment.
+while IFS= read -r -d '' pair; do
+  case "${pair%%=*}" in
+    CLACTION_SESSION_ID | CLACTION_BASE_SHA | CLACTION_SNAPSHOT_DIR | CLACTION_SNAPSHOT_STORE | CLACTION_SNAPSHOT_REPO | \
+      CLACTION_SNAPSHOT_BASE_DIR | CLACTION_SNAPSHOT_HOME | CLACTION_SNAPSHOT_MAX_MB | CLACTION_SNAPSHOT_EXCLUDE | CLACTION_SNAPSHOT_INCLUDE)
+      export "${pair%%=*}=${pair#*=}"
+      ;;
+  esac
+done < "$state/save-state"
 [[ -n "${CLACTION_SNAPSHOT_DIR:-}" && -n "${CLACTION_SNAPSHOT_STORE:-}" ]] || skip "snapshots are off for this session"
 [[ -n "${CLACTION_BASE_SHA:-}" ]] || skip "the session has no base commit, or the checkout is not on it"
 

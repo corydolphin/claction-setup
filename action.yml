@@ -1,7 +1,7 @@
 # Claction setup action: run one Claude Code session that Claction dispatched to this workflow.
 #
 # Use it as the last step of the repo's claction.yml, after the repo's own CI setup
-# (toolchains, private packages) so the session starts with those in place (spec §5).
+# (toolchains, private packages) so the session starts with those in place (specs/04-inside-the-job.md).
 # The job needs `permissions: id-token: write`: the action trades the run's GitHub OIDC
 # token for the session's work order, so no secret is ever stored in the repo.
 
@@ -157,6 +157,8 @@ runs:
       shell: bash
       env:
         CLACTION_STATE_DIR: ${{ runner.temp }}/claction-state
+        CLACTION_ORIGIN: ${{ inputs.claction-origin }}
+        CLACTION_ORDER_ID: ${{ inputs.order-id }}
       run: bash "$GITHUB_ACTION_PATH/snapshot-save.sh"
 
     - name: Store the session's workspace in the cache

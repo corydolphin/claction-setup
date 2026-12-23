@@ -3,7 +3,7 @@
 # starts Claude Code for the session, and before that restores the session's saved workspace and
 # exports the session creator's own variables ($CLACTION_STATE_DIR/private/variables, from job.sh).
 # The runner has by now cloned or reset the checkout, and Claude has not started, so this is
-# the one moment a restore can't race with either (spec §5, "Session snapshots").
+# the one moment a restore can't race with either (specs/04-inside-the-job.md).
 #
 # Everything else in the runner's own environment goes through unchanged, and so do the
 # arguments: the runner requires that nothing comes before "$@" when this starts Claude Code.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Save or restore a session's workspace, so a resumed session finds its git state, its uncommitted
 # and untracked work and its home folder where it left them. specs/how-this-works.md explains the
-# design for users; spec §5 ("Session snapshots") has the decisions.
+# design for users; specs/04-inside-the-job.md has the decisions.
 #
 #   snapshot.sh save DIR      record the session's workspace in DIR
 #   snapshot.sh restore DIR   put it back from DIR
