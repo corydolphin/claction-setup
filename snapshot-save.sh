@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Save step: after the runner exits, snapshot the session's workspace if that is safe, encrypt it with
+# With `snapshot`: the runner's post-session hook (job.sh installs it) takes the snapshot. The runner
+# deletes the session's branch, pushed or not, right after that hook (Claude Code 2.1.332), so this is
+# the last moment the workspace is whole. It is left in CLACTION_SNAPSHOT_DIR for the save step.
+#
+# Save step: after the runner exits, take the hook's snapshot, or make one now if the hook didn't run
+# or finish (a runner that was killed deletes no branch). Then, if saving is safe, encrypt it with
 # the session's key, tell Claction which snapshot the next run should restore, and say so
 # (`saved=true|false` in $GITHUB_OUTPUT) so the action can store it.
 #
@@ -27,6 +32,7 @@ set -uo pipefail
 # The job's own stdout, for workflow commands: ask's stdout is its reply, read by $(...).
 exec 3>&1
 
+mode="${1:-}"
 state="${CLACTION_STATE_DIR:?CLACTION_STATE_DIR is required}"
 log() { echo "[claction] snapshot: $*" >&2; }
 out() { [[ -n "${GITHUB_OUTPUT:-}" ]] && echo "saved=$1" >> "$GITHUB_OUTPUT"; return 0; }
@@ -34,7 +40,6 @@ skip() { log "not saving: $1"; out false; exit 0; }
 
 [[ -f "$state/save-state" ]] || skip "this job did not get as far as claiming the session"
 [[ -f "$state/started" ]] || skip "this job did not start the session"
-: "${CLACTION_ORIGIN:?CLACTION_ORIGIN is required}" "${CLACTION_ORDER_ID:?CLACTION_ORDER_ID is required}"
 # Read as data, never evaluated: the session ran as this user and could have written anything here.
 # Only the names snapshot.sh and this script use; exported because snapshot.sh reads its environment.
 while IFS= read -r -d '' pair; do
@@ -48,10 +53,24 @@ done < "$state/save-state"
 [[ -n "${CLACTION_SNAPSHOT_DIR:-}" && -n "${CLACTION_SNAPSHOT_STORE:-}" ]] || skip "snapshots are off for this session"
 [[ -n "${CLACTION_BASE_SHA:-}" ]] || skip "the session has no base commit, or the checkout is not on it"
 
-[[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" && -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]] || skip "no OIDC request to ask Claction for the session's key with (permissions: id-token: write)"
-
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 plain="$CLACTION_SNAPSHOT_DIR"
+restore=$(cat "$state/restore-result" 2>/dev/null || echo unknown)
+take() {
+  rm -rf "${plain:?}"
+  bash "${CLACTION_SNAPSHOT_SCRIPT:-$script_dir/snapshot.sh}" save "$plain"
+}
+if [[ "$mode" == snapshot ]]; then
+  case "$restore" in restored | none) ;; *) exit 0 ;; esac
+  # The mark comes last: without it the save step makes its own.
+  rm -f "$state/hook-saved"
+  take 2>"$state/save.log" && : > "$state/hook-saved"
+  exit
+fi
+
+: "${CLACTION_ORIGIN:?CLACTION_ORIGIN is required}" "${CLACTION_ORDER_ID:?CLACTION_ORDER_ID is required}"
+[[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" && -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]] || skip "no OIDC request to ask Claction for the session's key with (permissions: id-token: write)"
+
 store="$CLACTION_SNAPSHOT_STORE"
 cleanup() { rm -rf "${plain:?}" "$state/snapshot.tar" "$state/save.log" "$store/snapshot.enc.new"; }
 trap cleanup EXIT
@@ -72,16 +91,18 @@ fail() {
   skip "$1"
 }
 
-restore=$(cat "$state/restore-result" 2>/dev/null || echo unknown)
 case "$restore" in
   restored | none) ;;
   *) fail "the earlier snapshot did not come back ($restore)" ;;
 esac
 
 rc=0
-rm -rf "${plain:?}"
-# Its log goes to the job's log once it ends, and its last line is the reason a failed save gives.
-bash "${CLACTION_SNAPSHOT_SCRIPT:-$script_dir/snapshot.sh}" save "$plain" 2>"$state/save.log" || rc=$?
+if [[ -f "$state/hook-saved" ]]; then
+  log "using the snapshot taken when the session ended"
+else
+  take 2>"$state/save.log" || rc=$?
+fi
+# Its log goes to the job's log now, and its last line is the reason a failed save gives.
 cat "$state/save.log" >&2
 if [[ $rc -ne 0 ]]; then
   why=$(grep -v '^\[claction\] snapshot: sizes:' "$state/save.log" 2>/dev/null | tail -n1 | sed 's/^\[claction\] snapshot: //')

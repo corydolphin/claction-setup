@@ -348,15 +348,6 @@ install_command_hook() {
   chmod 755 "$hooks_dir/command"
 }
 
-# Add a command to the hook the runner runs when the session ends here (its post-session hook).
-add_post_session() {
-  if [[ ! -e "$hooks_dir/post-session" ]]; then
-    printf '#!/usr/bin/env bash\n' > "$hooks_dir/post-session"
-    chmod 755 "$hooks_dir/post-session"
-  fi
-  printf '%s || true\n' "$1" >> "$hooks_dir/post-session"
-}
-
 # Session snapshots: restore the session's saved workspace in the runner's command hook, save it
 # after the runner exits (action.yml). Both only when this checkout is on the commit the session
 # starts from: a snapshot is a delta on that commit, so it is never applied to another one.
@@ -382,10 +373,6 @@ if [[ "$snapshot_on" == true ]]; then
   rm -rf "$CLACTION_SNAPSHOT_DIR"
   mkdir -p "$CLACTION_SNAPSHOT_DIR"
   install_command_hook
-  # The runner deletes the session's branch right after this hook, before the save step (snapshot.sh).
-  # First in the hook, which has a time limit. Values, not state.env: the session could have rewritten that.
-  add_post_session "$(printf 'env CLACTION_SNAPSHOT_REPO=%q CLACTION_SNAPSHOT_HOME=%q CLACTION_SESSION_ID=%q CLACTION_BASE_SHA=%q CLACTION_SNAPSHOT_BASE_DIR=%q bash %q note-branches %q' \
-    "$shared_workspace" "$HOME" "$CLACTION_SESSION_ID" "$CLACTION_BASE_SHA" "$base_dir" "$action_dir/snapshot.sh" "$work")"
 else
   CLACTION_SNAPSHOT_DIR=""
   CLACTION_BASE_SHA=""
@@ -527,6 +514,7 @@ unset note
 
 # Previews: `claction-preview open <port>` (preview.mjs), on PATH for the session, and a skill
 # section saying how to use it.
+suspend_preview=""
 # A sandbox's image may lack node, which claction-preview is written in: then it has no previews.
 if [[ -n "$preview_token" && -n "$sandbox_token_file" ]] && ! command -v node > /dev/null; then
   log "no node in this sandbox: claction-preview is not set up"
@@ -590,7 +578,25 @@ it, and someone opening the URL wakes the sandbox (about half a minute) without 
   # When the session ends on this runner, detach its tunnel right away (the URL then shows a
   # "paused" page linking to the session) instead of waiting for the cron sweeper.
   # Not in a sandbox: its tunnel stays, so that a viewer's request can wake it (control plane src/preview.ts).
-  [[ -n "$sandbox_token_file" ]] || add_post_session "$(printf '%q suspend' "$preview_dir/bin/claction-preview")"
+  if [[ -z "$sandbox_token_file" ]]; then
+    suspend_preview="$work/suspend-preview"
+    printf '#!/usr/bin/env bash\n%q suspend || true\n' "$preview_dir/bin/claction-preview" > "$suspend_preview"
+    chmod 755 "$suspend_preview"
+  fi
+fi
+# What the runner runs when the session ends here (its post-session hook), with a time limit. env -i: the
+# snapshot is taken as the save step would, with none of the runner's settings for git in hooks.
+if [[ -n "$suspend_preview" || "$snapshot_on" == true ]]; then
+  {
+    echo '#!/usr/bin/env bash'
+    if [[ -n "$suspend_preview" ]]; then printf '%q\n' "$suspend_preview"; fi
+    if [[ "$snapshot_on" == true ]]; then
+      printf 'env -i PATH=%q HOME=%q GIT_CONFIG_GLOBAL=%q CLACTION_STATE_DIR=%q bash %q snapshot\n' \
+        "$PATH" "$HOME" "$GIT_CONFIG_GLOBAL" "$work" "$action_dir/snapshot-save.sh"
+    fi
+  } > "$hooks_dir/post-session"
+  chmod 755 "$hooks_dir/post-session"
+  runner_extra+=(--post-session-hook-timeout-sec 300)
 fi
 unset preview_token earlier_previews
 
@@ -716,7 +722,8 @@ case "$session_control" in true | false) ;; *) log "session-control must be true
 if [[ "$session_control" == true ]]; then
   command_env CLACTION_RUNNER_PID "$$"
   command_env CLACTION_SESSION_DELAY_SEC "${CLACTION_SESSION_DELAY_SEC:-15}"
-  command_env CLACTION_POST_SESSION_HOOK "$hooks_dir/post-session"
+  # Not the whole hook: a restart kills a session that is still working, and the snapshot comes after.
+  command_env CLACTION_POST_SESSION_HOOK "$suspend_preview"
   # In the home folder, so a snapshot carries the list to the next run.
   command_env CLACTION_INCLUDE_FILE "$HOME/.claction/include"
   command_env CLACTION_SESSION_REPO "$session_repo"
