@@ -201,7 +201,9 @@ save_repo() { # <repo> <dst> <base> <top: 1 for the checkout itself>
   local bundle_refs=()
   while IFS= read -r e; do bundle_refs+=("$e"); done < <(
     { cut -d' ' -f2 "$dst/refs.txt"; g -C "$r" for-each-ref --format='%(refname)' refs/claction/; } | sort -u)
-  if ! g -C "$r" bundle create -q "$dst/repo.bundle" "${bundle_refs[@]}" --not "$b" 2>"$dst/.bundle.err"; then
+  # pack.useSparse=false: git's quicker default only leaves out files it meets at the same path in
+  # the base commit. The index blobs of a raw index have no paths, so all of them would be packed.
+  if ! g -C "$r" -c pack.useSparse=false bundle create -q "$dst/repo.bundle" "${bundle_refs[@]}" --not "$b" 2>"$dst/.bundle.err"; then
     log "git bundle failed in $r: $(cat "$dst/.bundle.err")"
     drop_refs "$r" refs/claction/
     return 1
