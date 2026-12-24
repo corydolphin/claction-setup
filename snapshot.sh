@@ -148,8 +148,10 @@ save_repo() { # <repo> <dst> <base> <top: 1 for the checkout itself>
   # commit I carries every blob it names. A tree can't hold conflicts, `git add -N` entries, or
   # skip-worktree and assume-unchanged flags.
   # Everything below reads a copy of the index: write-tree and status would update the real one.
+  # The copies keep its mtime (cp -p). Git reads a file again when the index is no newer than it: a
+  # newer copy would hide an edit made in the same second as the `git add` before it.
   local tmp_index="$dst/.index.tmp" index_copy="$dst/.index.copy"
-  if [[ -f "$gd/index" ]]; then cp "$gd/index" "$index_copy"; else rm -f "$index_copy"; fi
+  if [[ -f "$gd/index" ]]; then cp -p "$gd/index" "$index_copy"; else rm -f "$index_copy"; fi
   local index_mode=tree idx tree="" unmerged flags
   unmerged=$(GIT_INDEX_FILE="$index_copy" g -C "$r" ls-files -u)
   flags=$( { GIT_INDEX_FILE="$index_copy" g -C "$r" ls-files -t | grep '^S ' || true
@@ -167,7 +169,7 @@ save_repo() { # <repo> <dst> <base> <top: 1 for the checkout itself>
   # The working tree, untracked files included and ignored ones not: `git add -A` into a copy of
   # the index (the real one is never touched). LFS files go through the clean filter as usual.
   local wt
-  if [[ -f "$index_copy" ]]; then cp "$index_copy" "$tmp_index"; else rm -f "$tmp_index"; fi
+  if [[ -f "$index_copy" ]]; then cp -p "$index_copy" "$tmp_index"; else rm -f "$tmp_index"; fi
   local spec=(.)
   for e in ${EXCLUDES[@]+"${EXCLUDES[@]}"}; do spec+=(":(exclude)$e" ":(exclude)*/$e"); done
   GIT_INDEX_FILE="$tmp_index" g -C "$r" add -A -- "${spec[@]}" 2>/dev/null
@@ -345,7 +347,15 @@ restore_repo() { # <repo> <src> [other: 1 for another repository]
 
   # Files as the session left them, then the index as it was (staged vs. unstaged, conflicts, flags).
   g -C "$r" read-tree --reset -u "$worktree^{tree}"
-  if [[ "$index_mode" == tree ]]; then g -C "$r" read-tree "$index^{tree}"; fi
+  # --reset keeps what git knows about each file (size, mtime) from the checkout above. A plain
+  # read-tree drops it, and the refresh below then reads every file: seconds in a large repository.
+  # But --reset also keeps skip-worktree and assume-unchanged flags, and a session saved as a tree had
+  # none: one this checkout came with would hide the session's edits from git, and from the next save.
+  if [[ "$index_mode" == tree ]]; then
+    local keep=--reset
+    if g -C "$r" ls-files -v | grep '^[a-zS] ' >/dev/null; then keep=""; fi
+    g -C "$r" read-tree ${keep:+"$keep"} "$index^{tree}"
+  fi
   untar_some "$src/git-state.tar" "$gd" # the raw index, merge/rebase state, info/, hooks/
   g -C "$r" update-index -q --refresh >/dev/null 2>&1 || true
   if [[ "$other" != 1 ]]; then tidy_base "$r" "$b" "$worktree"; fi
