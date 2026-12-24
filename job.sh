@@ -311,32 +311,10 @@ if [[ "${CLACTION_SHARE_CHECKOUT:-true}" == true && -n "${GITHUB_REPOSITORY:-}" 
 fi
 unset workspace origin
 
-# A repository's own hooks folder: the job's setup steps point core.hooksPath at it in the
-# checkout's config (AGENTS.md-style `git config core.hooksPath .githooks`). The runner's git setup
-# (--configure-git) installs its own hooks through a global core.hooksPath; they add the
-# Co-authored-by trailer and then run only .git/hooks/<name>. So the repo's hooks (a pre-commit
-# formatter) are linked there, each a two-line script that runs the one in the folder, and the
-# local core.hooksPath is dropped: both run, the runner's first. A .git/hooks file already there wins.
-use_repo_hooks() { # <checkout>
-  local r="$1" hp gd h name n=0
-  hp=$(git -C "$r" config --local --get core.hooksPath 2>/dev/null) || return 0
-  hp="${hp%/}"
-  if [[ ! "$hp" =~ ^[A-Za-z0-9._/-]+$ || "$hp" == /* || "/$hp/" == */../* ]]; then log "$r: core.hooksPath $hp is not a folder in the checkout; leaving it"; return 0; fi
-  [[ -d "$r/$hp" ]] || return 0
-  gd=$(git -C "$r" rev-parse --absolute-git-dir)
-  mkdir -p "$gd/hooks"
-  for h in "$r/$hp"/*; do
-    name="${h##*/}"
-    [[ -f "$h" && -x "$h" && "$name" =~ ^[a-z][a-z-]*$ ]] || continue
-    [[ -e "$gd/hooks/$name" ]] && continue
-    # shellcheck disable=SC2016 # the hook expands it, not this script
-    printf '#!/bin/sh\n# Claction: runs this repository'"'"'s own %s hook (core.hooksPath %s).\nexec "$(git rev-parse --show-toplevel)/%s/%s" "$@"\n' "$name" "$hp" "$hp" "$name" > "$gd/hooks/$name"
-    chmod 755 "$gd/hooks/$name"
-    n=$((n + 1))
-  done
-  git -C "$r" config --local --unset-all core.hooksPath
-  log "$r: the repository's own hooks in $hp run from .git/hooks ($n linked), after the runner's"
-}
+# A repository's own hooks folder (repo-hooks.sh): linked into .git/hooks, so that it runs after
+# the runner's hooks instead of replacing them.
+# shellcheck source=actions/setup/repo-hooks.sh
+source "$action_dir/repo-hooks.sh"
 if [[ -n "$shared_workspace" ]]; then use_repo_hooks "$shared_workspace"; fi
 # A sandbox's checkout is already where the runner keeps it: nothing to share, only its hooks.
 if [[ -z "$shared_workspace" && -d "${CLACTION_REPO_DIR:-}/.git" ]]; then use_repo_hooks "$(cd "$CLACTION_REPO_DIR" && pwd -P)"; fi
@@ -378,6 +356,14 @@ else
   CLACTION_BASE_SHA=""
   snapshot_store=""
 fi
+# A sandbox's setup script (CLACTION_SETUP_SCRIPT, the repository's own from Claction): the command
+# hook runs it in the checkout before Claude starts, once for each version of the script.
+setup_script="${CLACTION_SETUP_SCRIPT:-}"
+if [[ -n "$setup_script" && ! -f "$setup_script" ]]; then setup_script=""; fi
+if [[ -n "$setup_script" ]]; then
+  log "setup script: $setup_script runs in the checkout before Claude starts"
+  install_command_hook
+fi
 # What the command hook and the save step (snapshot-save.sh) need to know, as two files. state.env is
 # shell, sourced by the command hook before Claude starts. save-state is data (NAME=value, each ended
 # by a NUL) for the save step, which runs after the session, could have been rewritten by it, and so
@@ -397,6 +383,10 @@ write_state() {
     CLACTION_SNAPSHOT_MAX_MB "${CLACTION_SNAPSHOT_MAX_MB:-4096}"
     CLACTION_SNAPSHOT_EXCLUDE "${CLACTION_SNAPSHOT_EXCLUDE:-}"
     CLACTION_SNAPSHOT_INCLUDE "${CLACTION_SNAPSHOT_INCLUDE:-}"
+    CLACTION_SETUP_SCRIPT "$setup_script"
+    CLACTION_SETUP_DIR "${CLACTION_SETUP_DIR:-}"
+    CLACTION_SETUP_REPO "${CLACTION_REPO_DIR:-$shared_workspace}"
+    CLACTION_SETUP_TIMEOUT_SEC "${CLACTION_SETUP_TIMEOUT_SEC:-}"
   )
   local i
   : > "$work/state.env"
@@ -475,6 +465,16 @@ NOTE
   )
 fi
 add_note "$note"
+if [[ -n "$setup_script" ]]; then
+  add_note "$(cat <<NOTE
+## Setup script (Claction sandbox)
+
+Before you started, this repository setup script ran in the checkout: $setup_script. Its output is
+in ${CLACTION_SETUP_DIR:-$setup_script.d}/log. If a tool it should have installed is missing, read
+that log first, and tell the user what failed.
+NOTE
+  )"
+fi
 
 # Git hooks: the runner's global core.hooksPath (its Co-authored-by hook) runs a repository's
 # .git/hooks, and nothing else. use_repo_hooks above links the job's checkouts' own hooks; this is
@@ -933,7 +933,7 @@ if [[ -n "$CLACTION_SNAPSHOT_DIR" ]]; then
     log "snapshots off: Claction did not give this run the session's snapshot key"
     CLACTION_SNAPSHOT_DIR="" CLACTION_BASE_SHA="" snapshot_store=""
     write_state
-    rm -f "$hooks_dir/command"
+    if [[ -z "$setup_script" ]]; then rm -f "$hooks_dir/command"; fi
   elif [[ -n "${CLACTION_SNAPSHOT_RUN_ID:-}" ]]; then
     enc="$snapshot_store/snapshot.enc"
     if [[ ! -f "$enc" ]]; then

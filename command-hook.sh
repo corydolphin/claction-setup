@@ -41,6 +41,12 @@ if [[ -n "${CLACTION_STATE_DIR:-}" && -n "${CLACTION_SNAPSHOT_DIR:-}" && ! -e "$
   fi
 fi
 
+# The repository's setup script for a sandbox (setup-script.sh): the steps a GitHub Actions job has
+# between its checkout and the session. Here, because the checkout exists only once the runner has
+# cloned it. A script that fails does not stop the session: Claude starts, and is pointed at the log.
+# shellcheck source=actions/setup/setup-script.sh
+source "$hook_dir/setup-script.sh"
+
 # The variables of the session's creator (specs/07-user-secrets.md): NAME=value entries, each ended by a
 # NUL. After the restore, so nothing of theirs is in the restore's environment. Claction has already
 # left out names that would steer the session (vault.ts), this loop's own among them.
