@@ -82,7 +82,22 @@ ask() {
   [[ -n "$oidc" && "$oidc" != null ]] || return 1
   [[ -n "${GITHUB_ACTIONS:-}" ]] && echo "::add-mask::$oidc" >&3
   body=$(jq -nc --arg o "$CLACTION_ORDER_ID" --arg p "$1" --arg d "${2:-}" '{order_id: $o, phase: $p} + (if $d == "" then {} elif $p == "snapshot-failed" then {reason: $d} else {digest: $d} end)')
-  curl -sS --fail-with-body -X POST "$CLACTION_ORIGIN/runner/work-order" -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" -d "$body"
+  # Told to slow down (429), or with Claction unreachable or failing, wait and ask again: this
+  # run's snapshot is only restored next time if Claction hears that it was saved.
+  local reply status try
+  reply=$(mktemp)
+  for try in 1 2 3 4 5; do
+    status=$(curl -sS -m 30 -o "$reply" -w '%{http_code}' -X POST "$CLACTION_ORIGIN/runner/work-order" -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" -d "$body" 2>/dev/null) || status=000
+    case "$status" in
+      2??) cat "$reply"; rm -f "$reply"; return 0 ;;
+      429) (( try == 5 )) || sleep "${CLACTION_SLOW_DOWN_SEC:-20}" ;;
+      000 | 5??) (( try == 5 )) || sleep "${CLACTION_RETRY_SEC:-3}" ;;
+      *) break ;;
+    esac
+  done
+  cat "$reply"
+  rm -f "$reply"
+  return 1
 }
 
 # Not saved, and this run's work is lost: tell Claction why (best effort), then skip. <reason>

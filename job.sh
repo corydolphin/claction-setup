@@ -30,7 +30,7 @@
 #           before Claction gets them: vault-seal.mjs)
 # Extra arguments are passed to `claude self-hosted-runner`.
 #
-# In a sandbox (docs/archil.md) there is no GitHub run to prove: Claction gives each start of the
+# In a sandbox (specs/08-archil-sandboxes.md) there is no GitHub run to prove: Claction gives each start of the
 # runner a token of its own, in the file CLACTION_SANDBOX_TOKEN_FILE, and this script sends that
 # wherever it would send the run's OIDC token. CLACTION_ORDER_ID is then the start's number. The
 # sandbox is the session's own machine and is paused, not thrown away: there are no snapshots, no
@@ -104,9 +104,7 @@ claim_phase() {
   # here and there (restoring the snapshot) can take longer than that.
   log "asking which session order $CLACTION_ORDER_ID is for"
   local response
-  response=$(curl -sS --fail-with-body -X POST "$CLACTION_ORIGIN/runner/work-order" \
-    -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" \
-    -d "$(jq -nc --arg o "$CLACTION_ORDER_ID" --arg v "${setup_version:-dev}" '{order_id: $o, setup_version: $v, phase: "session"}')") || { log "claim refused: $response"; exit 1; }
+  response=$(ask_claction "$oidc" "$(jq -nc --arg o "$CLACTION_ORDER_ID" --arg v "${setup_version:-dev}" '{order_id: $o, setup_version: $v, phase: "session"}')") || { log "claim refused: $response"; exit 1; }
   # The reply (preview token, earlier previews, the session): the run phase's.
   # The preview token is readable by the session on purpose (it lets it open previews for this job only).
   printf '%s' "$response" > "$work/claim.json"
@@ -153,6 +151,29 @@ claim_phase() {
   } > "$work/claim.env"
 }
 
+# Ask Claction's work-order route and print its reply. Told to slow down (429), or with Claction
+# unreachable or failing, it waits and asks again, five times in all: neither is a refusal. Fails,
+# still printing the reply, on anything else that is not a success. <token> <json body>
+# TODO: not yet run in a real job, on GitHub Actions or in a sandbox: job.test.mjs runs it against
+# a stand-in for Claction. The same for the save step's `ask` (snapshot-save.sh).
+ask_claction() {
+  local reply status try
+  reply=$(mktemp)
+  for try in 1 2 3 4 5; do
+    status=$(curl -sS -m 30 -o "$reply" -w '%{http_code}' -X POST "$CLACTION_ORIGIN/runner/work-order" \
+      -H "Authorization: Bearer $1" -H "Content-Type: application/json" -d "$2" 2>/dev/null) || status=000
+    case "$status" in
+      2??) cat "$reply"; rm -f "$reply"; return 0 ;;
+      429) (( try == 5 )) || sleep "${CLACTION_SLOW_DOWN_SEC:-20}" ;;
+      000 | 5??) (( try == 5 )) || sleep "${CLACTION_RETRY_SEC:-3}" ;;
+      *) break ;;
+    esac
+  done
+  cat "$reply"
+  rm -f "$reply"
+  return 1
+}
+
 # Print this run's GitHub OIDC token, for Claction. The caller masks it: this runs inside $(...),
 # where a mask command would become part of the value. <request url> <request token>
 oidc_token() {
@@ -180,9 +201,7 @@ run_token() {
 snapshot_key_reply() {
   local oidc reply
   oidc=$(oidc_token "$1" "$2")
-  reply=$(curl -sS --fail-with-body -X POST "$CLACTION_ORIGIN/runner/work-order" \
-    -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" \
-    -d "$(jq -nc --arg o "$CLACTION_ORDER_ID" '{order_id: $o, phase: "snapshot-key"}')") || return 1
+  reply=$(ask_claction "$oidc" "$(jq -nc --arg o "$CLACTION_ORDER_ID" '{order_id: $o, phase: "snapshot-key"}')") || return 1
   jq -e '.key | strings' <<<"$reply" >/dev/null || return 1
   printf '%s' "$reply"
 }
@@ -215,6 +234,10 @@ fetch_work_order() {
       202)
         if [[ "$told" == 0 ]]; then log "the session's work order ran out during setup; waiting for the next one (up to $wait_min minutes)"; told=1; fi
         pause=$(jq -r '.retry_after // 5' "$body" 2>/dev/null || echo 5)
+        ;;
+      429)
+        # Told to slow down: not a refusal. Wait and ask again, for as long as the wait allows.
+        pause="${CLACTION_SLOW_DOWN_SEC:-20}"
         ;;
       000 | 5??)
         # Claction unreachable or failing: a few tries, not the whole wait.
@@ -797,7 +820,8 @@ load_vault() {
     return 1
   fi
   for try in 1 2 3; do
-    (( try == 1 )) || sleep "${CLACTION_VAULT_RETRY_SEC:-3}"
+    # Told to slow down, it waits as long as for any other request; unreachable or failing, a moment.
+    if (( try > 1 )); then if [[ "$status" == 429 ]]; then sleep "${CLACTION_SLOW_DOWN_SEC:-20}"; else sleep "${CLACTION_VAULT_RETRY_SEC:-3}"; fi; fi
     oidc=$(run_token "$oidc_request_url" "$oidc_request_token") || return 1
     mask "$oidc"
     status=$(curl -sS -m 15 -o "$reply" -w '%{http_code}' -X POST "$CLACTION_ORIGIN/runner/work-order" \

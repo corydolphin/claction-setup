@@ -15,6 +15,9 @@
 // Cloudflare Tunnel; this starts `cloudflared` with its token and a small proxy on
 // 127.0.0.1:PROXY_PORT. Claction's Worker forwards each viewer request down the tunnel with the
 // port and a per-job secret in headers; the proxy checks both and forwards to localhost:<port>.
+// Paths under /__claction/ are Claction's own and never reach the app: there the proxy takes
+// Claction's messages (a visitor was refused), which come with a second secret, the event secret,
+// that no forwarded request carries.
 // Plain Node, no dependencies.
 
 import { spawn } from "node:child_process";
@@ -105,11 +108,51 @@ export function authorize(headers, state) {
   return Number.isInteger(port) && (state.ports ?? []).includes(port) ? port : null;
 }
 
-/** Whether a request carries this job's proxy secret (the Worker's), whatever its port. */
-function fromWorker(headers, state) {
-  const secret = Buffer.from(String(headers["x-claction-secret"] ?? ""));
-  const expected = Buffer.from(String(state.proxy_secret ?? ""));
+/**
+ * Whether a request is Claction's own message: it carries this job's event secret. Not the proxy
+ * secret: every viewer's request arrives with that one, put there by the Worker.
+ */
+export function fromClaction(headers, state) {
+  const secret = Buffer.from(String(headers["x-claction-event-secret"] ?? ""));
+  const expected = Buffer.from(String(state.event_secret ?? ""));
   return expected.length > 0 && secret.length === expected.length && timingSafeEqual(secret, expected);
+}
+
+/**
+ * Whether a request path is under /__claction/, however it is spelled (percent-encoded, doubled or
+ * backward slashes, another case): Claction's, never the app's.
+ */
+export function controlPath(url) {
+  let path = String(url ?? "").split("?")[0];
+  for (let i = 0; i < 3; i++) {
+    const decoded = path.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    if (decoded === path) break;
+    path = decoded;
+  }
+  path = path.replace(/[\\/]+/g, "/").toLowerCase();
+  return path === "/__claction" || path.startsWith("/__claction/");
+}
+
+/** A GitHub login: the only form in which a message from Claction names a visitor. */
+const GITHUB_LOGIN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$/;
+/** Why Claction refused a visitor: the reasons it can give, and the words for each. */
+const REFUSAL_REASONS = { no_repository_access: "they have no access to the repository on GitHub" };
+
+/**
+ * A message from Claction as an event to record, or null. Claude reads events as Claction's own
+ * words, so nothing in one is free text: a known kind, a reason from the fixed set, a port, and a
+ * login only in the form of one.
+ */
+export function claimedEvent(e) {
+  if (!e || e.kind !== "viewer_refused" || !Object.hasOwn(REFUSAL_REASONS, e.reason)) return null;
+  if (e.login !== undefined && (typeof e.login !== "string" || !GITHUB_LOGIN.test(e.login))) return null;
+  const port = Number(e.port);
+  return {
+    kind: "viewer_refused",
+    ...(e.login !== undefined && { login: e.login }),
+    ...(Number.isInteger(port) && port >= 1 && port <= 65535 && { port }),
+    reason: e.reason,
+  };
 }
 
 // Events: what went wrong for viewers, for `claction-preview watch` (and so for Claude).
@@ -149,7 +192,11 @@ export function describeEvent(e) {
     return `[${when} UTC] A viewer's ${e.method ?? "GET"} ${e.path ?? "/"}${port} got HTTP ${e.status} from the app. Check its logs.`;
   }
   if (e.kind === "viewer_refused") {
-    return `[${when} UTC] GitHub user @${e.login} tried to open the preview${port} and was refused: ${e.reason}. Tell the user, who can give them access to the repository on GitHub if they should see it.`;
+    // Read back from the log as it was checked on the way in: a login and a reason are printed only
+    // as what they are, never as text.
+    const who = typeof e.login === "string" && GITHUB_LOGIN.test(e.login) ? `GitHub user @${e.login}` : "Someone signed in to GitHub who is not in this organization on Claction";
+    const why = Object.hasOwn(REFUSAL_REASONS, e.reason) ? `: ${REFUSAL_REASONS[e.reason]}` : "";
+    return `[${when} UTC] ${who} tried to open the preview${Number.isInteger(e.port) ? port : ""} and was refused${why}. Tell the user, who can give them access to the repository on GitHub if they should see it.`;
   }
   return `[${when} UTC] Preview event: ${JSON.stringify(e)}`;
 }
@@ -191,9 +238,11 @@ export function createProxy(stateFile) {
   const busy = holdTouch(join(dirname(stateFile), "hold"));
   const record = eventRecorder(dirname(stateFile));
   const server = createServer((req, res) => {
-    // Claction's Worker telling the session something about its preview (a viewer it refused).
-    if (req.url === "/__claction/event" && req.method === "POST") {
-      if (!fromWorker(req.headers, state())) return void res.writeHead(403, { "content-type": "text/plain" }).end("Forbidden\n");
+    // Claction's own paths: its message that a visitor was refused, and nothing else. None of them
+    // goes to the app, whatever secret the request carries.
+    if (controlPath(req.url)) {
+      if (String(req.url).split("?")[0] !== "/__claction/event" || req.method !== "POST") return void res.writeHead(404, { "content-type": "text/plain" }).end("Not found\n");
+      if (!fromClaction(req.headers, state())) return void res.writeHead(403, { "content-type": "text/plain" }).end("Forbidden\n");
       let body = "";
       req.setEncoding("utf8");
       req.on("data", (c) => {
@@ -203,11 +252,9 @@ export function createProxy(stateFile) {
       req.on("end", () => {
         let e = null;
         try {
-          e = JSON.parse(body);
+          e = claimedEvent(JSON.parse(body));
         } catch {}
-        if (e && e.kind === "viewer_refused" && typeof e.login === "string") {
-          record({ kind: "viewer_refused", login: e.login.slice(0, 64), port: Number(e.port) || undefined, reason: String(e.reason ?? "no access").slice(0, 200) });
-        }
+        if (e) record(e);
         res.writeHead(204).end();
       });
       return;
@@ -238,7 +285,7 @@ export function createProxy(stateFile) {
 
   // WebSockets (hot reload): pass the upgrade and then the raw bytes through.
   server.on("upgrade", (req, socket, head) => {
-    const port = authorize(req.headers, state());
+    const port = controlPath(req.url) ? null : authorize(req.headers, state());
     if (!port) return socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
     busy();
     const upstream = connect({ host: "localhost", port, autoSelectFamily: true }, () => {
@@ -334,24 +381,32 @@ async function ensureProxy(dir) {
 
 // Commands
 
-async function api(dir, method, body, query = "") {
+/**
+ * Asks Claction about this job's preview. Told to slow down, or to ask again shortly (429 or 503
+ * with Retry-After), it waits and asks again: `retries` times, a minute at most each.
+ */
+async function api(dir, method, body, query = "", { retries = 2 } = {}) {
   const { claction_origin, token } = readJson(join(dir, "config.json"), {});
   if (!claction_origin || !token) throw new Error("this job has no preview token (Claction didn't hand one out)");
-  const res = await fetch(`${claction_origin}/runner/preview${query}`, {
-    method,
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    ...(body && { body: JSON.stringify(body) }),
-    signal: AbortSignal.timeout(60_000),
-  });
-  const data = res.status === 204 ? {} : await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error ?? `Claction answered HTTP ${res.status}`);
-  return data;
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(`${claction_origin}/runner/preview${query}`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      ...(body && { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const data = res.status === 204 ? {} : await res.json().catch(() => ({}));
+    if (res.ok) return data;
+    const wait = Number(res.headers.get("retry-after"));
+    if (attempt >= retries || (res.status !== 429 && res.status !== 503) || !(wait > 0)) throw new Error(data.error ?? `Claction answered HTTP ${res.status}`);
+    await sleep(Math.min(wait, 60) * 1000);
+  }
 }
 
 async function openPreview(dir, port) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("usage: claction-preview open <port>");
   const result = await api(dir, "POST", { port, proxy_port: PROXY_PORT });
-  const state = { preview_id: result.preview_id, ports: result.ports, proxy_secret: result.proxy_secret, urls: { ...readJson(join(dir, "state.json"), {}).urls, [port]: result.url } };
+  const state = { preview_id: result.preview_id, ports: result.ports, proxy_secret: result.proxy_secret, event_secret: result.event_secret ?? undefined, urls: { ...readJson(join(dir, "state.json"), {}).urls, [port]: result.url } };
   writePrivate(join(dir, "state.json"), JSON.stringify(state));
   await ensureProxy(dir);
   await ensureCloudflared(dir, result.tunnel_token);
@@ -422,7 +477,8 @@ async function main(argv) {
       rmSync(join(dir, "state.json"), { force: true });
       console.log("Previews closed.");
     } else if (existsSync(join(dir, "state.json"))) {
-      await api(dir, "DELETE", undefined, "?keep=1");
+      // The runner's post-session hook: one try, so a busy Claction can't hold the job up (its sweeper detaches the tunnel).
+      await api(dir, "DELETE", undefined, "?keep=1", { retries: 0 });
       console.log("Previews paused; their URLs come back when this session opens them on a new runner.");
     }
   } else if (command === "watch") {
