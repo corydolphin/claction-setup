@@ -1,72 +1,12 @@
 #!/usr/bin/env bash
-# Save or restore a session's workspace, so a resumed session finds its git state, its uncommitted
-# and untracked work and its home folder where it left them. specs/how-this-works.md explains the
-# design for users; specs/04-inside-the-job.md has the decisions.
+# Save or restore a session's git-delta workspace snapshot.
+# See specs/backends/github-actions.md#4-the-snapshot and architecture/protocols.md#snapshot-git-delta-and-encryption.
 #
-#   snapshot.sh save DIR      record the session's workspace in DIR
-#   snapshot.sh restore DIR   put it back from DIR
-#
-# Every run of a session starts from the same base commit, so a snapshot only records what the
-# session changed on top of it (a git delta), never the repository itself:
-#
-#   DIR/repo/repo.bundle     git bundle of every new object: local commits, the index (commit I),
-#                            the working tree incl. untracked files (commit W, via a temporary index),
-#                            stashes, and commits an in-progress merge, rebase or cherry-pick names
-#   DIR/repo/meta            the base commit, HEAD, and which commits are I and W
-#   DIR/repo/refs.txt        branches, tags and remote-tracking refs, as they were
-#   DIR/repo/stash.txt       the stash list, newest first
-#   DIR/repo/git-state.tar   .git files outside refs: merge/rebase/cherry-pick state, info/, hooks/,
-#                            and the raw index when a tree can't express it (conflicts, git add -N,
-#                            skip-worktree, assume-unchanged)
-#   DIR/repo/lfs.tar         Git LFS objects the base commit doesn't have
-#   DIR/repo/include.tar     ignored files on the include list (CLACTION_SNAPSHOT_INCLUDE)
-#   DIR/repo/empty-dirs      empty folders (git doesn't track them)
-#   DIR/repo/branch-config   branch.* settings (upstreams), re-applied over the runner's .git/config
-#   DIR/repo/submodules/P/   the same, for each checked-out submodule at path P
-#   DIR/repos/OWNER/NAME/    the same, for each other repository of the session (the runner clones
-#                            them under CLACTION_SNAPSHOT_BASE_DIR), as a delta on that repository's
-#                            own base commit
-#   DIR/repos.txt            which repositories are under DIR/repos
-#   DIR/home.tar             the session's home folder, minus the runner's own files and caches
-#                            (HOME_OWN, HOME_CACHES)
-#   DIR/.claction-snapshot   the marker, written last
-#
-# Ignored files that aren't on the include list (node_modules, build output) are not saved: the
-# job's setup steps rebuild them from the same commit on every run.
-#
-# Safety rules, each tested in snapshot.test.mjs:
-#   - The marker is removed before a save starts and written after it finishes, so a save that was
-#     cut off is never restored.
-#   - A snapshot only restores into the session that saved it, onto the commit it was saved on.
-#   - Restore never touches .git/config (the runner's remotes and credentials; only branch.* keys are
-#     re-applied) or the runner's own files in the home folder.
-#   - Restore consumes the marker: a run that dies before saving again leaves nothing older behind.
-#   - Over the size cap, the git state always stays: the largest parts of the home folder are left out
-#     (largest first, and the log names them) until it fits. Only when the git state alone is over the
-#     cap is nothing kept (the old snapshot is gone too). A snapshot is never truncated.
-#
-# Environment:
-#   CLACTION_SNAPSHOT_REPO     the session's checkout (required)
-#   CLACTION_SNAPSHOT_HOME     the session's home folder (required)
-#   CLACTION_SESSION_ID        the Claude Code session (required)
-#   CLACTION_BASE_SHA          the commit every run of the session starts from (required)
-#   CLACTION_SNAPSHOT_MAX_MB   size cap for a save (4096)
-#   CLACTION_SNAPSHOT_EXCLUDE  paths or patterns to leave out, one per line or comma-separated
-#   CLACTION_SNAPSHOT_INCLUDE  ignored paths or globs in the checkout to keep anyway (.env, local.db)
-#   CLACTION_STATE_DIR         job.sh's state: its vault-files lists files in the home folder that are logins
-#                              from the user's vault (vault.sh), never saved here (optional)
-#   CLACTION_SNAPSHOT_BASE_DIR the runner's --base-dir: the other repositories of the session are
-#                              its OWNER/NAME folders (optional)
-#
-# Other repositories: the runner clones them on every run at whatever their default branch is then,
-# and a session can gain one at any time. Each gets a base commit of its own the first time a save
-# sees it (where its HEAD forks from its origin's default branch), kept in the snapshot and in the
-# clone (.git/claction-base) and reused by every later save, as the session's commit is for its own
-# checkout. A restore fetches that commit from origin when the new clone lacks it, then applies the
-# delta. One that can't be saved or restored is skipped with a log line: the rest still is.
-#
-# Exit status: 0 done; 3 over the size cap (save); 4 refused (restore: wrong session or commit,
-# unreadable marker, base commit missing); 5 no snapshot (restore); 2 bad usage; 1 a failure.
+# Usage: snapshot.sh save|restore DIR
+# Required env: CLACTION_SNAPSHOT_REPO, CLACTION_SNAPSHOT_HOME, CLACTION_SESSION_ID, CLACTION_BASE_SHA
+# Optional env: CLACTION_SNAPSHOT_MAX_MB (4096), CLACTION_SNAPSHOT_EXCLUDE, CLACTION_SNAPSHOT_INCLUDE,
+#               CLACTION_STATE_DIR (for vault-files exclusion), CLACTION_SNAPSHOT_BASE_DIR (extra repos)
+# Exit status: 0 done; 3 over size cap (save); 4 refused (restore); 5 no snapshot (restore); 2 usage; 1 error.
 set -Eeuo pipefail
 trap 'rc=$?; echo "[claction] snapshot: failed (line $LINENO, exit $rc)" >&2; exit 1' ERR
 
@@ -96,9 +36,7 @@ dir=$(cd "$dir" && pwd)
 
 # The runner's own files in the home folder, and caches anything can rebuild.
 HOME_OWN=(./.claude ./.gitconfig ./.claction-preview ./.cache)
-# Package managers' download caches: the next install fills them again. Left out of a save only (a
-# snapshot that has them still restores). Yarn's global cache alone can be gigabytes (Dec 9: a
-# 4.3 GB home folder over the cap lost a run's branches).
+# Package managers' download caches: rebuilt on install; omitted on save only.
 HOME_CACHES=(./.yarn/berry/cache ./.npm ./.pnpm-store ./.local/share/pnpm/store ./.bun/install/cache
   ./.cargo/registry ./.cargo/git ./go/pkg/mod ./.gradle/caches ./.m2/repository ./.nuget/packages)
 # .git files that hold an in-progress operation (and info/, hooks/): saved as they are.
@@ -106,14 +44,14 @@ GIT_STATE=(MERGE_HEAD MERGE_MSG MERGE_MODE MERGE_AUTOSTASH AUTO_MERGE CHERRY_PIC
   ORIG_HEAD REBASE_HEAD BISECT_LOG BISECT_START BISECT_EXPECTED_REV BISECT_NAMES BISECT_TERMS
   BISECT_ANCESTORS_OK rebase-merge rebase-apply sequencer info hooks)
 
-# patterns, excludes: how the include and exclude values are read (shared with session.sh).
 # shellcheck source=patterns.sh
 source "$(dirname "${BASH_SOURCE[0]}")/patterns.sh"
 EXCLUDES=(); while IFS= read -r p; do EXCLUDES+=("$p"); done < <(patterns "${CLACTION_SNAPSHOT_EXCLUDE:-}")
 INCLUDES=(); while IFS= read -r p; do INCLUDES+=("$p"); done < <(patterns "${CLACTION_SNAPSHOT_INCLUDE:-}")
 
-# git, never running the session's hooks or a background gc mid-snapshot, and never taking the
-# optional locks (`git status` would otherwise refresh and rewrite the session's index).
+# Never run session hooks, background gc, or optional locks during snapshot.
+# TODO: specs/security-model.md#the-save-step: also -c core.fsmonitor=false, and match include
+# patterns without a shell (`bash -c 'for f in …'` below).
 g() { GIT_OPTIONAL_LOCKS=0 git -c core.hooksPath=/dev/null -c gc.auto=0 -c maintenance.auto=false "$@"; }
 # commit-tree needs an identity; the runner's git config may have none.
 ident() { GIT_AUTHOR_NAME=claction GIT_AUTHOR_EMAIL=snapshot@claction.invalid GIT_COMMITTER_NAME=claction GIT_COMMITTER_EMAIL=snapshot@claction.invalid "$@"; }
@@ -390,8 +328,7 @@ restore_repo() { # <repo> <src> [other: 1 for another repository]
   done < "$src/submodules.txt"
 }
 
-# The restore allow-lists (specs/06-security-model.md, "The session key"): checked for the whole
-# snapshot, submodules included, before anything is restored, so a refusal leaves nothing half done.
+# Restore allow-lists (specs/security-model.md#the-session-key): checked before anything is extracted.
 tar_check() { node "$(dirname "${BASH_SOURCE[0]}")/tar-check.mjs" "$@"; }
 check_repo() { # <src>
   local src="$1" path k v

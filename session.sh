@@ -1,39 +1,14 @@
 #!/usr/bin/env bash
-# claction-session: what a session can do about itself.
+# claction-session: session lifecycle and snapshot-include CLI.
+# See specs/backends/github-actions.md#commands-available-to-the-session.
 #
-#   claction-session status           the runner's clock, what holds the session, what is saved
-#   claction-session end              release the session from this runner, after Claude's reply
-#   claction-session restart          drop this runner and have the session start again on a fresh one
-#   claction-session include <path>.. also save these ignored files of the checkout in the snapshot
-#                                     (alone: list them)
-#   session.sh wait <mode>            (internal) the delayed part, started by end and restart
-#
-# include appends to CLACTION_INCLUDE_FILE (~/.claction/include, in the home folder, which a
-# snapshot saves whole): one path per line, which snapshot.sh adds to the repository's
-# snapshot-include. snapshot.sh reads it as untrusted input (the session wrote it, the save step
-# has the job's privileges): literal paths only, never evaluated.
-#
-# Why a delay: Claude runs this inside a turn. Pausing the session at once would cut the reply
-# that tells the user what is happening, so the work waits CLACTION_SESSION_DELAY_SEC (15) first.
-#
-# end:     SIGTERM to the runner. job.sh starts it with --defer-shutdown-max-min, so it parks the
-#          session instead of re-queueing it: the runner exits, the job ends, and the user's next
-#          message resumes the session on a new runner (the same as an idle release).
-# restart: the runner is killed without a park (SIGKILL, after its children, so no second copy of
-#          the session is left running here). Anthropic sees no heartbeat for about 60 s and
-#          offers the session again (runner_lost); Claction dispatches a fresh run for it. The
-#          post-session hook runs first (it detaches the preview tunnel), then the job's save step
-#          still stores the workspace, since the runner's step ends and the next steps run.
-#
-# Env (job.sh writes it to the file the command sources): CLACTION_RUNNER_PID (the runner: job.sh
-# execs it), CLACTION_SESSION_DELAY_SEC (15), CLACTION_POST_SESSION_HOOK (optional; run before a
-# restart), CLACTION_INCLUDE_FILE, CLACTION_SESSION_REPO (the checkout), CLACTION_SNAPSHOT_ON, and
-# for status: CLACTION_RUNNER_STARTED, CLACTION_RUNNER_ENDS_AT (epoch seconds), CLACTION_IDLE_MIN,
-# CLACTION_KEEP_FILE (keep-awake's deadline file), CLACTION_RESUMED, and the repository owner's
-# CLACTION_SNAPSHOT_INCLUDE and CLACTION_SNAPSHOT_EXCLUDE, shown so Claude knows what is saved
-# already, and so include can refuse what the owner leaves out; CLACTION_SNAPSHOT_MAX_MB (the size
-# cap) and CLACTION_SNAPSHOT_LAST_MB (the size of the workspace this run started from), if known.
-# Exit codes: 0 done, 2 usage, 1 could not do it (no runner, path refused).
+# Usage: claction-session status | end | restart | include [PATH...]
+#        session.sh wait <mode>   (internal delayed trigger)
+# Env: CLACTION_RUNNER_PID, CLACTION_SESSION_DELAY_SEC (15), CLACTION_POST_SESSION_HOOK,
+#      CLACTION_INCLUDE_FILE, CLACTION_SESSION_REPO, CLACTION_SNAPSHOT_ON, CLACTION_RUNNER_STARTED,
+#      CLACTION_RUNNER_ENDS_AT, CLACTION_IDLE_MIN, CLACTION_KEEP_FILE, CLACTION_RESUMED,
+#      CLACTION_SNAPSHOT_INCLUDE, CLACTION_SNAPSHOT_EXCLUDE, CLACTION_SNAPSHOT_MAX_MB, CLACTION_SNAPSHOT_LAST_MB
+# Exit codes: 0 done, 2 usage, 1 error.
 set -euo pipefail
 
 runner="${CLACTION_RUNNER_PID:?}"

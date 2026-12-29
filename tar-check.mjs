@@ -1,20 +1,8 @@
 #!/usr/bin/env node
-// Check a snapshot archive before snapshot.sh extracts it: the restore allow-lists of
-// specs/06-security-model.md ("The session key", guarantee 7), as a second layer under the
-// encryption. It reads the tar headers itself, so it behaves the same with GNU tar (runners) and
-// bsdtar (macOS), and never trusts how either prints names.
-//
-//   tar-check.mjs ARCHIVE [--only A,B,...] [--never A,B,...] [--no-symlinks] [--no-dot-git]
-//
-// Every archive: no absolute path, no `..`, nothing but files, folders and symbolic links (no hard
-// links or devices), and nothing written through a symbolic link the archive itself creates.
-//   --only        every member's first path component is one of these (a trailing * is a prefix)
-//   --never       no member's first path component is one of these
-//   --no-symlinks no symbolic links at all
-//   --no-dot-git  no path component is `.git`
-// An empty file is an empty archive (snapshot.sh writes one when there is nothing to save).
-//
-// Exit status: 0 fine; 4 refused (says which member and why); 2 bad usage; 1 unreadable.
+// Snapshot tar allow-list checker (specs/security-model.md#the-session-key,
+// architecture/protocols.md#session-key-encryption-flow).
+// Usage: tar-check.mjs ARCHIVE [--only A,B,...] [--never A,B,...] [--no-symlinks] [--no-dot-git]
+// Exit status: 0 fine; 4 refused; 2 bad usage; 1 unreadable.
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 
 const BLOCK = 512;
@@ -106,6 +94,9 @@ function check(name, type, link, symlinks) {
   }
 }
 
+// TODO: specs/security-model.md#the-session-key (guarantee 7): refuse an archive that uses
+// a feature this check does not read the way tar does (a global or per-file extended header that
+// renames or resizes a member, a sparse map), so the check and the extraction cannot disagree.
 function walk(fd, size) {
   const head = Buffer.alloc(BLOCK);
   const symlinks = new Set();

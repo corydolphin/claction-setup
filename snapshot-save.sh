@@ -1,33 +1,8 @@
 #!/usr/bin/env bash
-# With `snapshot`: the runner's post-session hook (job.sh installs it) takes the snapshot. The runner
-# deletes the session's branch, pushed or not, right after that hook (Claude Code 2.1.332), so this is
-# the last moment the workspace is whole. It is left in CLACTION_SNAPSHOT_DIR for the save step.
-#
-# Save step: after the runner exits, take the hook's snapshot, or make one now if the hook didn't run
-# or finish (a runner that was killed deletes no branch). Then, if saving is safe, encrypt it with
-# the session's key, tell Claction which snapshot the next run should restore, and say so
-# (`saved=true|false` in $GITHUB_OUTPUT) so the action can store it.
-#
-# It saves only when ALL of these hold; each skip says why in the job log:
-#   - this job started the session (job.sh left the `started` mark just before the runner), so a
-#     job that failed before that never overwrites a good snapshot with an empty checkout;
-#   - the session has a base commit and the checkout was verified to be on it;
-#   - the earlier snapshot, if there was one, came back (restore-result `restored`) or there was
-#     none to restore (`none`). A restore that failed half-way is left alone.
-#   - Claction gives this run the session's key, and accepts its report. It refuses a run that no
-#     longer holds the session (a newer run was dispatched), so a late save never replaces a newer one.
-# A failed save never fails the job (the session itself already ran). When this run started the
-# session but its save failed (too big, a broken restore, encryption), it tells Claction why
-# (phase "snapshot-failed"), so the next run tells Claude this run's local work is not in what it
-# restores (job.sh).
-#
-# The plaintext is saved into CLACTION_SNAPSHOT_DIR (private to the job) and removed once
-# encrypted; only CLACTION_SNAPSHOT_STORE/snapshot.enc is left for storage (specs/06-security-model.md).
-#
-# Environment, from the action and never from a file the session could have rewritten:
-# CLACTION_STATE_DIR (job.sh's state; holds save-state, started, restore-result), CLACTION_ORIGIN and
-# CLACTION_ORDER_ID (where the job's OIDC token goes, and for which order), and the job's OIDC request
-# (ACTIONS_ID_TOKEN_REQUEST_URL, ACTIONS_ID_TOKEN_REQUEST_TOKEN).
+# Post-session snapshot hook (`snapshot`) and final save step (encrypt + report digest).
+# See specs/backends/github-actions.md#3-inside-the-job-the-setup-action and specs/security-model.md#the-save-step.
+# Env (from action.yml): CLACTION_STATE_DIR, CLACTION_ORIGIN, CLACTION_ORDER_ID,
+#                        ACTIONS_ID_TOKEN_REQUEST_URL, ACTIONS_ID_TOKEN_REQUEST_TOKEN
 set -uo pipefail
 # The job's own stdout, for workflow commands: ask's stdout is its reply, read by $(...).
 exec 3>&1
@@ -38,6 +13,9 @@ log() { echo "[claction] snapshot: $*" >&2; }
 out() { [[ -n "${GITHUB_OUTPUT:-}" ]] && echo "saved=$1" >> "$GITHUB_OUTPUT"; return 0; }
 skip() { log "not saving: $1"; out false; exit 0; }
 
+# TODO: specs/security-model.md#the-save-step: when this step takes the snapshot itself, read
+# include/exclude from action.yml inputs (not save-state), run snapshot.sh by fixed path under
+# `env -i`, and check size against snapshot-max-mb before encrypting.
 [[ -f "$state/save-state" ]] || skip "this job did not get as far as claiming the session"
 [[ -f "$state/started" ]] || skip "this job did not start the session"
 # Read as data, never evaluated: the session ran as this user and could have written anything here.

@@ -1,56 +1,18 @@
 #!/usr/bin/env bash
-# Runner job: trade this run's GitHub OIDC token for the session's work order,
-# then run one Claude Code self-hosted runner with it (specs/04-inside-the-job.md).
+# Runner job: claim the session and work order, prepare the environment, and exec `claude self-hosted-runner`.
+# See specs/backends/github-actions.md#3-inside-the-job-the-setup-action,
+#     specs/backends/archil-sandboxes.md#2-how-a-start-proves-itself,
+#     and architecture/protocols.md#why-post-runnerwork-order-has-5-phases.
 #
-# The core of the claction setup action (action.yml). Runs inside the dispatched
-# GitHub Actions job (which needs `id-token: write`) or under the e2e fake GitHub,
-# which provides the same OIDC request variables.
-#
-# The script ends by exec-ing the runner, and action.yml exec-s the script, so the step's
-# shell, this script and the runner are one process. Linux shows a process's environment as
-# it was at its last exec (/proc/<pid>/environ, readable by any process of the same user), so
-# once the runner starts, no process left in the step still holds the job's OIDC request
-# token. Hosted runners also give the job passwordless sudo, so a session can always act as
-# the job itself; this narrows what leaks by accident, it isn't a sandbox (see README).
-#
-# Signals reach the runner directly. On SIGTERM/SIGINT (job cancelled, or e2e teardown) it
-# stops taking work and, CLACTION_DEFER_SHUTDOWN_MIN later (default 0.05 min = 3 s), parks
-# its session server-side, so the user's next message resumes it. (A plain drain would
-# re-queue it as if the runner had crashed, and another runner would pick it up.)
-#
-# Required: CLACTION_ORDER_ID, CLACTION_ORIGIN,
-#           ACTIONS_ID_TOKEN_REQUEST_URL, ACTIONS_ID_TOKEN_REQUEST_TOKEN
-# Optional: CLACTION_OIDC_AUDIENCE (claction), CLACTION_RUNNER_HOME, CLACTION_BASE_DIR,
-#           CLACTION_IDLE_MIN (2), CLACTION_MAX_MIN (10), CLACTION_DEFER_SHUTDOWN_MIN (0.05),
-#           CLACTION_JOB_TIMEOUT_MIN (the job's timeout-minutes; none: no retire time),
-#           CLACTION_STARTUP_MIN (5), CLACTION_KEEP_MAX_MIN (60; 0 turns claction-keep-awake
-#           off), CLACTION_SESSION_CONTROL (true; false turns claction-session off),
-#           CLACTION_SESSION_DELAY_SEC (15), CLACTION_ORDER_WAIT_MIN (15: how long the run phase
-#           waits for a work order), CLAUDE_BIN (claude), CLACTION_VAULT_KEY (encrypts tool logins
-#           before Claction gets them: vault-seal.mjs)
+# Required env: CLACTION_ORDER_ID, CLACTION_ORIGIN, and either CLACTION_SANDBOX_TOKEN_FILE
+#               or ACTIONS_ID_TOKEN_REQUEST_URL + ACTIONS_ID_TOKEN_REQUEST_TOKEN.
+# Optional env: CLACTION_PHASE (all|claim|run), CLACTION_STATE_DIR, CLACTION_OIDC_AUDIENCE (claction),
+#               CLACTION_RUNNER_HOME, CLACTION_BASE_DIR, CLACTION_REPO_DIR, CLACTION_IDLE_MIN (2; 15 via action.yml),
+#               CLACTION_MAX_MIN (10 on Actions; unset in sandboxes), CLACTION_DEFER_SHUTDOWN_MIN (0.05),
+#               CLACTION_JOB_TIMEOUT_MIN, CLACTION_STARTUP_MIN (5), CLACTION_KEEP_MAX_MIN (60),
+#               CLACTION_SESSION_CONTROL (true), CLACTION_SESSION_DELAY_SEC (15), CLACTION_ORDER_WAIT_MIN (15),
+#               CLACTION_STORAGE (actions-cache), CLACTION_SNAPSHOT_*, CLACTION_VAULT_KEY, CLAUDE_BIN (claude).
 # Extra arguments are passed to `claude self-hosted-runner`.
-#
-# In a sandbox (specs/08-archil-sandboxes.md) there is no GitHub run to prove: Claction gives each start of the
-# runner a token of its own, in the file CLACTION_SANDBOX_TOKEN_FILE, and this script sends that
-# wherever it would send the run's OIDC token. CLACTION_ORDER_ID is then the start's number. The
-# sandbox is the session's own machine and is paused, not thrown away: there are no snapshots, no
-# session cap unless CLACTION_MAX_MIN is set, and Claude is told so. CLACTION_REPO_DIR names the
-# session's checkout, already where the runner keeps it, so that its own git hooks are linked.
-#
-# Phases (CLACTION_PHASE): the action runs `claim` and `run` as separate steps, so that steps
-# which need to know the session (restoring its snapshot from the cache) can run between them;
-# unset, one process does both (e2e, and anyone running the script directly).
-#   claim  ask Claction, with the run's OIDC token, which session this is; leave its details in
-#          CLACTION_STATE_DIR; report the session to the action ($GITHUB_OUTPUT)
-#   run    read them back, prepare the machine, fetch the work order (waiting for the next one
-#          if the last ran out during setup) and run the runner (never returns)
-#
-# Session snapshots (snapshot.sh): CLACTION_STORAGE ("actions-cache", the only backend so far; unset
-# means no snapshots, as when this script runs outside the action), CLACTION_SNAPSHOT_DIR (the folder
-# the storage backend keeps the encrypted snapshot in, once restored), CLACTION_SNAPSHOT_MAX_MB, CLACTION_SNAPSHOT_EXCLUDE,
-# CLACTION_SNAPSHOT_INCLUDE. A snapshot is stored encrypted with the session's key (seal.mjs), which
-# Claction gives only to the run holding the work order: the run phase decrypts it into a private
-# folder before the runner starts, and never passes the key on.
 set -euo pipefail
 
 phase="${CLACTION_PHASE:-all}"
@@ -79,6 +41,9 @@ private="$work/private"
 mkdir -p "$private"
 action_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
+# TODO: specs/backends/github-actions.md#what-the-job-checks-about-itself: outside a sandbox,
+# stop here unless GITHUB_EVENT_NAME is workflow_dispatch and GITHUB_REF starts with
+# refs/heads/claction/session/, before asking for an OIDC token.
 claim_phase() {
   # Before claiming: a work order is single-use, so a setup mistake must not cost one.
   case "${CLACTION_STORAGE:-}" in
@@ -99,30 +64,22 @@ claim_phase() {
   local setup_version
   setup_version=$(head -c 40 "$action_dir/VERSION" 2>/dev/null | tr -cd 'A-Za-z0-9._+-' || true)
 
-  # Which session this run is for. The work order itself is fetched later, just before the runner
-  # starts (fetch_work_order): it is only good for a couple of minutes, and the steps between
-  # here and there (restoring the snapshot) can take longer than that.
   log "asking which session order $CLACTION_ORDER_ID is for"
   local response
   response=$(ask_claction "$oidc" "$(jq -nc --arg o "$CLACTION_ORDER_ID" --arg v "${setup_version:-dev}" '{order_id: $o, setup_version: $v, phase: "session"}')") || { log "claim refused: $response"; exit 1; }
-  # The reply (preview token, earlier previews, the session): the run phase's.
-  # The preview token is readable by the session on purpose (it lets it open previews for this job only).
+  # Preview token is intentionally readable by the session so it can open previews for this job only.
   printf '%s' "$response" > "$work/claim.json"
   local preview_token
   preview_token=$(jq -r '.preview_token // empty' <<<"$response")
   [[ -n "$preview_token" ]] && mask "$preview_token"
 
-  # The session: where its saved workspace belongs (specs/02-session-loop.md). base_sha is the
-  # commit every run of it starts from.
+  # Session identity and snapshot metadata (specs/backends/github-actions.md#1-session-records-branches-and-dispatch).
   local session_id base_sha resumed snapshot_dir="" snapshot_run snapshot_digest
   session_id=$(jq -r '.session.id // empty' <<<"$response" | tr -cd 'A-Za-z0-9_-')
   base_sha=$(jq -r '.session.base_sha // empty' <<<"$response" | tr -cd 'a-f0-9')
   resumed=$(jq -r '.session.resumed // false' <<<"$response")
-  # The snapshot to restore: the run that saved it (its cache key) and the SHA-256 it reported.
-  # Nothing else is restored, so an older or forged copy in storage is never picked up.
   snapshot_run=$(jq -r '.session.snapshot.run_id // empty' <<<"$response" | tr -cd '0-9')
   snapshot_digest=$(jq -r '.session.snapshot.digest // empty' <<<"$response" | tr -cd 'a-f0-9')
-  # A later run that could not save: its local work is not in that snapshot (job.sh tells Claude).
   local missed_run missed_reason
   missed_run=$(jq -r '.session.snapshot_missed.run_id // empty' <<<"$response" | tr -cd '0-9')
   missed_reason=$(jq -r '.session.snapshot_missed.reason // empty' <<<"$response" | tr -cd '[:print:]' | tr -d '`$\\' | cut -c1-300)
@@ -151,11 +108,7 @@ claim_phase() {
   } > "$work/claim.env"
 }
 
-# Ask Claction's work-order route and print its reply. Told to slow down (429), or with Claction
-# unreachable or failing, it waits and asks again, five times in all: neither is a refusal. Fails,
-# still printing the reply, on anything else that is not a success. <token> <json body>
-# TODO: not yet run in a real job, on GitHub Actions or in a sandbox: job.test.mjs runs it against
-# a stand-in for Claction. The same for the save step's `ask` (snapshot-save.sh).
+# POST /runner/work-order with 5 retries on 429/5xx/network errors (specs/session-lifecycle.md#6-claiming-a-work-order).
 ask_claction() {
   local reply status try
   reply=$(mktemp)
@@ -268,9 +221,8 @@ earlier_previews=$(jq -r '(.previews // [])[] | "- port \(.port): \(.url)"' "$wo
 # shellcheck disable=SC1091
 source "$work/claim.env"
 
-# Claude can use any credential the session can read: clear the job's (specs/04-inside-the-job.md). The OIDC request
-# is kept in two shell variables (not exported, so no child process gets them) for the one call
-# left to make with it, fetch_work_order; they go when this process becomes the runner.
+# Clear job credentials before starting Claude (specs/backends/github-actions.md#run-phase-preparation-order).
+# Keep OIDC request vars unexported for fetch_work_order; cleared on exec.
 oidc_request_url="${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
 oidc_request_token="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
 # The org's own key for logins goes the same way: load_vault makes the user's key from it.
@@ -279,15 +231,9 @@ unset CLACTION_VAULT_KEY
 unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_RUNTIME_TOKEN \
   ACTIONS_CACHE_URL ACTIONS_RESULTS_URL GITHUB_TOKEN GH_TOKEN
 
-# Shared caches: the job's setup steps (setup-node's npm cache, pip, pnpm, Go, Cargo) restored
-# them under the job's HOME. The session clones the repo again, so point its tools at those
-# caches before HOME moves: its own install then runs from a warm cache. Values the job already
-# set win; only directories that exist are used.
+# Point tool caches at the job's HOME before isolating session HOME.
 job_home="$HOME"
 export npm_config_cache="${npm_config_cache:-$job_home/.npm}"
-# Yarn 2+ keeps its download cache in its global folder (~/.yarn/berry) when a repository sets
-# enableGlobalCache, the default since Yarn 4: in the session's home folder that is gigabytes in
-# every snapshot. Outside it, like the other caches here.
 export YARN_GLOBAL_FOLDER="${YARN_GLOBAL_FOLDER:-$job_home/.yarn/berry}"
 [[ -d "$job_home/.cache" ]] && export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$job_home/.cache}"
 [[ -d "$job_home/.local/share/pnpm/store" ]] && export npm_config_store_dir="${npm_config_store_dir:-$job_home/.local/share/pnpm/store}"
@@ -300,18 +246,14 @@ runner_extra=()
 hooks_dir="$work/hooks"
 mkdir -p "$hooks_dir"
 
-# Own HOME and git config, so the runner's git setup can't touch the job's (specs/04-inside-the-job.md).
+# Isolated HOME and git config (specs/backends/github-actions.md#run-phase-preparation-order).
 export HOME="${CLACTION_RUNNER_HOME:-$work/home}"
 mkdir -p "$HOME"
 export GIT_CONFIG_GLOBAL="$HOME/.gitconfig"
 base_dir="${CLACTION_BASE_DIR:-$work/workspace}"
 mkdir -p "$base_dir"
 
-# One checkout for the job and the session (tested live Dec 1): given --repository-folder, the
-# runner fetches the session's branch into the job's checkout instead of cloning again, so the
-# session starts with everything the job's setup steps built (node_modules, virtualenvs, build
-# output), in place. (It refuses a symlink at <base-dir>/owner/repo.) The folder must be a real
-# path. Off with CLACTION_SHARE_CHECKOUT=false.
+# Reuse the job's checkout via --repository-folder so setup-step build outputs stay in place (off with CLACTION_SHARE_CHECKOUT=false).
 workspace="${GITHUB_WORKSPACE:-}"
 shared_workspace=""
 if [[ "${CLACTION_SHARE_CHECKOUT:-true}" == true && -n "${GITHUB_REPOSITORY:-}" && -d "$workspace/.git" ]]; then
@@ -677,8 +619,7 @@ fi
 command_env CLACTION_IDLE_MIN "${CLACTION_IDLE_MIN:-2}"
 command_env CLACTION_RUNNER_STARTED "$started_at"
 command_env CLACTION_RUNNER_ENDS_AT "$ends_at"
-# In Claude's context from the start, not only in claction-session status: the stop comes in the
-# middle of whatever is running (Dec 9: every run of a long session ended mid-task at its cap).
+# Tell Claude the hard stop time upfront since it interrupts mid-task.
 if [[ "$ends_at" =~ ^[0-9]+$ ]]; then
   note=$(cat <<NOTE
 ## Runner stop (Claction)
@@ -803,10 +744,7 @@ fi
 : "${CLACTION_ORDER_ID:?CLACTION_ORDER_ID is required}"
 [[ -n "$sandbox_token_file" || ( -n "$oidc_request_url" && -n "$oidc_request_token" ) ]] || { log "no OIDC request to fetch the work order with: the job needs permissions: id-token: write"; exit 1; }
 
-# The secrets of whoever started the session that they allow in this repository
-# (specs/07-user-secrets.md): some for the command hook to export, some that the session asks for
-# with claction-vault (vault.sh). Never worth failing a session over: without them it starts, and
-# Claude is told.
+# Creator's vault secrets (specs/vault.md#how-a-secret-is-released); failures warn Claude rather than aborting.
 variables_file="$private/variables"
 vault_token_file="$private/vault-token"
 # The user's own key for their logins; no file without a vault-key.
@@ -844,7 +782,7 @@ load_vault() {
       [[ -n "${!name+x}" ]] && log "vault: $name from the user's vault replaces the one this workflow sets"
       names+="${names:+, }\`$name\`"
     done < "$variables_file"
-    log "vault: loaded the user's variables for this repository"
+    log "vault: loaded the user's variables for this session"
   fi
   jq -j '.token // empty' "$reply" > "$vault_token_file" || return 1
   [[ -s "$vault_token_file" ]] || return 0
@@ -865,7 +803,7 @@ The user can store variables (tokens, keys) and logins of command-line tools wit
 sessions. They choose which repositories each one works in, and whether a variable is in your environment
 from the start or given on demand.
 
-- `claction-vault ls`: the names that work in this repository.
+- `claction-vault ls`: the names that work in this session, in any of its repositories.
 - `claction-vault run NAME -- COMMAND`: runs one command with that variable in its environment. Your
   own shell never has it, so let the command expand it, in single quotes:
   `claction-vault run NAME -- bash -c '\''curl -H "Authorization: Bearer $NAME" https://...'\''`.
@@ -908,11 +846,40 @@ if ! load_vault; then
   log "vault: unavailable, starting without the user's secrets${vault_problem:+: $vault_problem}"
   add_note "## The user's own secrets are unavailable (Claction vault)
 
-Claction could not load any secrets the user stored for this repository, so variables they expect may be
+Claction could not load any secrets the user stored for this session, so variables they expect may be
 missing. If a task needs one, tell the user${vault_problem:+ why: $vault_problem}; a restarted session tries again."
 fi
 rm -f "$private/vault.reply"
 unset vault_key vault_problem
+
+# Org cloud identity (specs/cloud-identity.md, Archil sandboxes only): claction-cloud and
+# docker-credential-claction on PATH. Ambient ADC/Docker wiring runs right after fetch_work_order
+# once the poller marks this start claimed.
+if [[ -n "$sandbox_token_file" && -s "$vault_token_file" && -f "$action_dir/cloud.sh" && -f "$action_dir/cloud-gcp.mjs" ]]; then
+  command_env CLACTION_CLOUD_TOKEN_FILE "$vault_token_file"
+  add_command claction-cloud cloud.sh
+  printf '#!/usr/bin/env bash\nset -a\nsource %q\nset +a\nexec node %q docker-helper "$@"\n' \
+    "$commands_env" "$action_dir/cloud-gcp.mjs" > "$commands_bin/docker-credential-claction"
+  chmod 755 "$commands_bin/docker-credential-claction"
+  add_skill '## Organization cloud identity: claction-cloud
+
+Your organization can configure federated cloud roles (OIDC, such as GCP Workload Identity
+Federation for pulling private Artifact Registry packages or container images) in Org Settings.
+
+- `claction-cloud ls`: list org cloud roles allowed in this sandbox (names, provider, and whether
+  each loads ambiently at start or on demand).
+- `claction-cloud run ROLE [--token-env VAR] -- COMMAND`: run one command with ROLE wired into
+  `GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, and Docker registry
+  credential helpers for that command alone. Add `--token-env VAR` (for example
+  `claction-cloud run artifact-reader --token-env GAR_NPM_TOKEN -- yarn install`) to inject a
+  short-lived GCP access token into VAR for tools such as Yarn 2+ that read an environment variable.
+
+Roles marked ambient at start are already wired into standard tooling (`gcloud`, Google Cloud SDKs,
+Artifact Registry plugins, and Docker when registries are listed). There is no command to print raw
+tokens; never print or commit credentials.'
+  skill_commands+=("claction-cloud")
+  skill_asks+=("to pull private cloud artifacts or authenticate to a GCP service account")
+fi
 
 # The note that points at the skill, or no skill at all when this run has no commands.
 if (( ${#skill_commands[@]} > 0 )); then
@@ -1019,13 +986,50 @@ if [[ -f "${CLACTION_SNAPSHOT_DIR:-}/.claction-snapshot" ]]; then
 fi
 command_env CLACTION_SNAPSHOT_MAX_MB "${CLACTION_SNAPSHOT_MAX_MB:-4096}"
 
-if [[ -f "$variables_file" ]]; then install_command_hook; fi
-# Hooks (the post-session preview hook, the command hook), if any were written.
-if [[ -n "$(ls -A "$hooks_dir" 2>/dev/null)" ]]; then runner_extra+=(--hooks-dir "$hooks_dir"); fi
-
 # The work order, now that nothing slow is left to do.
 fetch_work_order "$oidc_request_url" "$oidc_request_token"
 unset oidc_request_url oidc_request_token shared_workspace checkout_head
+
+# Ambient org cloud identity (specs/cloud-identity.md, Archil sandboxes only): fetched once the
+# start has claimed its work order. Never fails session startup: if unavailable, Claude is told.
+cloud_dir="$private/cloud"
+rm -rf "$cloud_dir"
+if [[ -n "$sandbox_token_file" && -s "$vault_token_file" && -f "$action_dir/cloud-gcp.mjs" ]]; then
+  if CLACTION_ORIGIN="$CLACTION_ORIGIN" CLACTION_CLOUD_TOKEN_FILE="$vault_token_file" \
+      node "$action_dir/cloud-gcp.mjs" wire-ambient "$cloud_dir" 2>/dev/null; then
+    cloud_ambient=$(jq -r '.ambientRole // empty' "$cloud_dir/summary.json" 2>/dev/null || true)
+    cloud_conflict=$(jq -r '(.ambientConflict // []) | join(", ")' "$cloud_dir/summary.json" 2>/dev/null || true)
+    cloud_demand=$(jq -r '[(.roles // [])[] | select(.load == "demand") | "`\(.name)`"] | join(", ")' "$cloud_dir/summary.json" 2>/dev/null || true)
+    if [[ -n "$cloud_conflict" ]]; then
+      log "cloud identity: multiple ambient roles match ($cloud_conflict); none wired by default"
+      add_note "## Organization cloud identity (Claction)
+
+Multiple ambient cloud roles match this multi-repository session ($cloud_conflict), so none was set as default. Use \`claction-cloud run ROLE -- COMMAND\` to pick one explicitly."
+    elif [[ -n "$cloud_ambient$cloud_demand" ]]; then
+      [[ -n "$cloud_ambient" ]] && log "cloud identity: wired ambient role $cloud_ambient"
+      add_note "## Organization cloud identity (Claction)
+${cloud_ambient:+
+Ambient role active in standard tooling (ADC / Docker): \`$cloud_ambient\`.}${cloud_demand:+
+On-demand roles: $cloud_demand. Use \`claction-cloud run ROLE -- COMMAND\`.}"
+    fi
+    unset cloud_ambient cloud_conflict cloud_demand
+  else
+    rm -rf "$cloud_dir"
+    log "cloud identity: unavailable, starting without org cloud roles"
+    add_note "## Organization cloud identity is unavailable (Claction)
+
+Claction could not load org cloud roles for this sandbox. If a task needs private cloud artifacts, tell the user; a restarted session tries again."
+  fi
+elif [[ -n "$sandbox_token_file" && -f "$action_dir/cloud-gcp.mjs" ]]; then
+  log "cloud identity: unavailable (no session token), starting without org cloud roles"
+  add_note "## Organization cloud identity is unavailable (Claction)
+
+Claction could not load org cloud roles for this sandbox because the session token was unavailable at start. If a task needs private cloud artifacts, tell the user; a restarted session tries again."
+fi
+
+if [[ -f "$variables_file" || -s "$cloud_dir/env" ]]; then install_command_hook; fi
+# Hooks (the post-session preview hook, the command hook), if any were written.
+if [[ -n "$(ls -A "$hooks_dir" 2>/dev/null)" ]]; then runner_extra+=(--hooks-dir "$hooks_dir"); fi
 
 log "starting runner (HOME=$HOME)"
 # The save step only saves for a job that got this far: the session was claimed and is about to start here.

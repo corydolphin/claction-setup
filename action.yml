@@ -1,9 +1,6 @@
-# Claction setup action: run one Claude Code session that Claction dispatched to this workflow.
-#
-# Use it as the last step of the repo's claction.yml, after the repo's own CI setup
-# (toolchains, private packages) so the session starts with those in place (specs/04-inside-the-job.md).
-# The job needs `permissions: id-token: write`: the action trades the run's GitHub OIDC
-# token for the session's work order, so no secret is ever stored in the repo.
+# Claction setup action: run one Claude Code session dispatched to this workflow
+# (specs/backends/github-actions.md#3-inside-the-job-the-setup-action).
+# Requires `permissions: id-token: write`.
 
 name: Claction session
 description: Runs a Claude Code self-hosted session dispatched by Claction, on this runner.
@@ -118,6 +115,8 @@ runs:
     # the rest of this repository's workflows.
     # Only the snapshot Claction recorded, by its exact key (the run that saved it): an older or forged
     # entry under the same session is never restored. It is still checked before use (job.sh).
+    # TODO: specs/security-model.md#the-session-key (guarantee 4): verify an entry planted under
+    # this cache key cannot write outside snapshot-dir before job.sh checks it.
     - name: Restore the session's workspace from the cache
       if: inputs.storage == 'actions-cache' && steps.claim.outputs.snapshot-run-id != ''
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

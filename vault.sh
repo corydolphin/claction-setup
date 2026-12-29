@@ -1,26 +1,8 @@
 #!/usr/bin/env bash
-# claction-vault: the user's own secrets, from inside their session (specs/07-user-secrets.md).
-#
-#   claction-vault ls                          the secrets that work in this repository: names only
-#   claction-vault run NAME [NAME..] -- CMD..  run CMD with those secrets, only there
-#   claction-vault request NAME                a link for the user to allow, or add, a secret here
-#   claction-vault save login/NAME FILE        a link for the user to keep a tool's login
-#   claction-vault wait NAME                   return once NAME works here (run it in the background)
-#
-# NAME is a variable (NPM_TOKEN), which CMD gets in its environment, or a login (login/codex): the
-# file a tool keeps its sign-in in. `run` puts that file in the home folder, takes it out again after
-# the command, and saves it back if the tool changed it. One command at a time uses a login, across
-# all the user's sessions: a refresh token often works once.
-#
-# There is no command that prints a value: it would land in the conversation. Claction checks every
-# call again (src/vault.ts): this run is still the session's, and its creator can still push here.
-#
-# Env (job.sh writes it to the file the command sources): CLACTION_ORIGIN; CLACTION_VAULT_TOKEN_FILE,
-# which holds the token for this run (temporary files go beside it, in the job's private folder, and are
-# deleted after use); CLACTION_VAULT_KEY_FILE, which holds the user's key when the workflow has a
-# vault-key (vault-seal.mjs); CLACTION_VAULT_FILES, the list of logins' files that snapshots leave out
-# (snapshot.sh).
-# Exit codes: 2 usage, 1 refused, 3 unreachable or busy (worth trying again), otherwise the command's own.
+# claction-vault: runner CLI for on-demand user secrets and logins (specs/vault.md#runner-cli-claction-vault).
+# Usage: claction-vault ls | run NAME [NAME..] -- CMD.. | request NAME | save login/NAME FILE | wait NAME
+# Env: CLACTION_ORIGIN, CLACTION_VAULT_TOKEN_FILE, CLACTION_VAULT_KEY_FILE, CLACTION_VAULT_FILES
+# Exit codes: 2 usage, 1 refused, 3 unreachable/busy, else command's own.
 set -euo pipefail
 
 usage() {
@@ -170,14 +152,14 @@ case "${1:-}" in
   ls)
     [[ $# -eq 1 ]] || usage
     reply=$(ask ls)
-    jq -r 'if (.secrets | length) == 0 then "No secret works in this repository. Ask the user for one with: claction-vault request NAME"
+    jq -r 'if (.secrets | length) == 0 then "No secret works in this session. Ask the user for one with: claction-vault request NAME"
       else .secrets[] | "\(.name)\t\(if .load == "start" then "at start: in the environment if it was there when this run began" else "on demand: claction-vault run \(.name) -- COMMAND" end)" end' <<<"$reply"
     ;;
   request)
     [[ $# -eq 2 ]] && is_name "$2" || usage
     reply=$(ask request "$2")
     if [[ $(jq -r '.available // false' <<<"$reply") == true ]]; then
-      echo "$2 already works in this repository: claction-vault run $2 -- COMMAND"
+      echo "$2 already works in this session: claction-vault run $2 -- COMMAND"
     else
       echo "Give the user this link (only they can use it, once, for 30 minutes):"
       jq -r .url <<<"$reply"
@@ -213,7 +195,7 @@ case "${1:-}" in
       reply=$(ask ls) || rc=$?
       # Not while a link for it is open: a login being replaced already works, as the old one.
       if [[ $rc -eq 0 ]] && jq -e --arg n "$2" 'any(.secrets[]; .name == $n) and all((.waiting // [])[]; . != $n)' <<<"$reply" >/dev/null; then
-        echo "$2 works in this repository now: claction-vault run $2 -- COMMAND"
+        echo "$2 works in this session now: claction-vault run $2 -- COMMAND"
         exit 0
       fi
       [[ $rc -eq 0 || $rc -eq 3 ]] || exit "$rc"

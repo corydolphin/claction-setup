@@ -116,10 +116,14 @@ session's home folder. Files git ignores are rebuilt by your setup steps from th
 you need kept in `snapshot-include`.
 
 A snapshot is a git delta (a `git bundle` of the new objects, plus a few small tars), usually kilobytes
-to megabytes. [How this works](../../specs/how-this-works.md#session-snapshots-your-work-survives-a-pause)
-explains what is saved and the safety rules; [Inside the job](../../specs/04-inside-the-job.md#the-snapshot)
+to megabytes. [How this works](../../docs/how-this-works.md#session-snapshots-your-work-survives-a-pause)
+explains what is saved and the safety rules; [GitHub Actions backend](../../specs/backends/github-actions.md#4-the-snapshot)
 has the edge cases and the tests that cover each.
 
+<!-- TODO: specs/security-model.md, "The save step": say which OIDC subject a session's job has
+(repo:OWNER/REPO:ref:refs/heads/claction/session/ID), and that a cloud role should trust one
+named branch, or a workflow at a named ref (job_workflow_ref with its @refs/heads/...), never every
+ref of the repository, nor a workflow by its file name alone. -->
 The `storage` input picks where snapshots are kept:
 
 | `storage` | Where it lives | Needs |
@@ -158,7 +162,8 @@ the job could. Treat this workflow like any workflow that runs a teammate's code
   repository or environment secrets to this job that you wouldn't hand to the session.
 - Put setup steps that need secrets (private registries, for example) before this action, and
   prefer short-lived credentials there.
-- Secrets a user stores in their Claction vault for this repository are for the sessions they start. They
+- A job also gets what the session's user keeps in their Claction vault, where it works in one of the
+  session's repositories, even if not in this one. That is for the session: the secrets
   are not set for your setup steps, but code in those steps, or run by the session, could get at them.
 - `vault-key` is the one secret meant for this action. The action clears it before Claude starts, but on a
   runner with `sudo` a session could still dig it out of the job's memory. By itself it opens nothing: the

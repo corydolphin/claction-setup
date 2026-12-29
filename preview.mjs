@@ -1,23 +1,7 @@
 #!/usr/bin/env node
-// claction-preview: share a web server running on this runner (specs/05-tenancy-onboarding-previews.md).
-//
-//   claction-preview open <port>   prints an HTTPS URL for localhost:<port>
-//   claction-preview close         ends this session's previews (their URLs stop working)
-//   claction-preview status        lists what's open
-//   claction-preview suspend       detaches this job's tunnel, keeping the URLs (the runner's
-//                                  post-session hook; the URL shows a "paused" page meanwhile)
-//   claction-preview watch         waits until a viewer's request fails (the app isn't answering,
-//                                  or Claction refused them), prints it and exits; --follow keeps
-//                                  going. Claude runs it as a background task, so it hears of it.
-//
-// job.sh installs a wrapper on PATH that passes --state <dir>; <dir>/config.json holds the
-// Claction API URL and this job's preview token. On first `open`, Claction creates the job's
-// Cloudflare Tunnel; this starts `cloudflared` with its token and a small proxy on
-// 127.0.0.1:PROXY_PORT. Claction's Worker forwards each viewer request down the tunnel with the
-// port and a per-job secret in headers; the proxy checks both and forwards to localhost:<port>.
-// Paths under /__claction/ are Claction's own and never reach the app: there the proxy takes
-// Claction's messages (a visitor was refused), which come with a second secret, the event secret,
-// that no forwarded request carries.
+// claction-preview: runner CLI and local tunnel proxy for session previews.
+// See specs/tenancy-and-previews.md#previews and architecture/protocols.md#preview-tunnel-routing.
+// Usage: claction-preview open <port> | close | status | suspend | watch [--follow]
 // Plain Node, no dependencies.
 
 import { spawn } from "node:child_process";

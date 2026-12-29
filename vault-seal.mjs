@@ -1,21 +1,9 @@
 #!/usr/bin/env node
-// A tool's login, from its file to the text Claction stores and back (specs/07-user-secrets.md,
-// "Logins"). With a key of the runner's own (the action's vault-key input), it is encrypted here first, so
-// Claction only ever has the ciphertext.
-//
-//   vault-seal.mjs derive USER        print the user's own key, made from CLACTION_VAULT_KEY
-//   vault-seal.mjs pack NAME PATH     stdin: the file; stdout: the text to store
-//   vault-seal.mjs unpack NAME PATH   the reverse
-//
-// Environment: CLACTION_VAULT_KEY (derive only: the org's key), CLACTION_VAULT_KEY_FILE (pack and unpack:
-// a file with the user's key; missing or empty means there is none).
-//
-// The session gets its user's key, never the org's: that one would open everyone's logins.
-// Format: base64 of the file, or "rk1." and base64 of a 12-byte IV, AES-256-GCM ciphertext and the
-// 16-byte tag. The login's name and path are the associated data, so what was saved as one login can't
-// be passed off as another or be written elsewhere.
-//
-// Exit status: 0 done; 4 it doesn't open with this key, or there is no key for it; 2 bad usage; 1 a failure.
+// Encode/encrypt vault login files with an optional per-user subkey (specs/vault.md#a-key-of-the-orgs-own).
+// Usage: vault-seal.mjs derive USER | pack NAME PATH | unpack NAME PATH
+// Env: CLACTION_VAULT_KEY (derive), CLACTION_VAULT_KEY_FILE (pack/unpack).
+// Format: base64(file) or "rk1." + base64(12 B IV + AES-256-GCM ciphertext + 16 B tag; AAD: name, path).
+// Exit status: 0 done; 4 bad/missing key; 2 usage; 1 error.
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, writeSync } from "node:fs";
 

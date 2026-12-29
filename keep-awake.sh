@@ -1,27 +1,10 @@
 #!/usr/bin/env bash
-# claction-keep-awake: let a session ask to stay on its runner while the user is quiet.
-#
-# Normally the runner releases a session after idle-minutes without user input (the next
-# message resumes it on a fresh runner). Claude runs this, on the user's request, when the
-# session should stay put for longer: a long background job, a dev server someone is about to
-# look at, a user who said "I'll be back in half an hour".
-#
-#   claction-keep-awake <minutes>   stay at least this long from now, even with no user input
-#   claction-keep-awake off         back to the normal idle release
-#   claction-keep-awake             say what is in force
-#   keep-awake.sh keeper <pid>      (job.sh) touch the hold file while a deadline is in force,
-#                                   until process <pid> (the runner) exits
-#
-# How: job.sh starts the runner with --hold-idle-file <hold>; the runner does not release an
-# idle session while that file changed in the last 180 s. This writes the deadline to
-# <keep file>, and job.sh's keeper loop touches <hold> until the deadline passes. Nothing here
-# can keep the session past the runner's own end (max-minutes, or the pause before the job's
-# timeout): the runner ignores the hold file then.
-#
-# Env (set by job.sh): CLACTION_KEEP_FILE, CLACTION_HOLD_FILE, CLACTION_KEEP_MAX_MIN,
-# CLACTION_IDLE_MIN, CLACTION_RUNNER_ENDS_AT (epoch seconds; empty if unknown),
-# CLACTION_KEEP_POLL_SEC (keeper only: how often it looks, 30).
-# Exit codes: 0 done, 2 usage or over the limit.
+# claction-keep-awake: hold a runner awake past idle timeout via --hold-idle-file.
+# See specs/backends/github-actions.md#commands-available-to-the-session.
+# Usage: claction-keep-awake [<minutes>|off] | keep-awake.sh keeper <pid>
+# Env: CLACTION_KEEP_FILE, CLACTION_HOLD_FILE, CLACTION_KEEP_MAX_MIN (60), CLACTION_IDLE_MIN (15),
+#      CLACTION_RUNNER_ENDS_AT, CLACTION_KEEP_POLL_SEC (30).
+# Exit codes: 0 done, 2 usage or over limit.
 set -euo pipefail
 
 keep_file="${CLACTION_KEEP_FILE:?}"

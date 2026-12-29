@@ -1,23 +1,10 @@
 #!/usr/bin/env node
-// Encrypt and authenticate a session's snapshot, so it can sit in storage other people can read or
-// write (specs/06-security-model.md, "The session key").
-//
-//   seal.mjs encrypt IN OUT   write OUT from IN; print OUT's SHA-256 (hex)
-//   seal.mjs decrypt IN OUT   check IN's SHA-256, then its tag; OUT exists only if both check out
-//
-// Environment, never arguments (those show in `ps`):
-//   CLACTION_SNAPSHOT_KEY     the session's key: 32 bytes, base64, from Claction's snapshot-key phase
-//   CLACTION_SESSION_ID       the session
-//   CLACTION_BASE_SHA         the commit every run of it starts from
-//   CLACTION_SNAPSHOT_RUN_ID  the run that saves (encrypt) or saved (decrypt) the snapshot
-//   CLACTION_SNAPSHOT_DIGEST  decrypt only: the SHA-256 Claction recorded when that run saved it
-//
-// Format: "CLSNAP1\n", a 12-byte IV, AES-256-GCM ciphertext, the 16-byte tag. Every run of a session
-// uses the session's key itself: the security boundary is the session, not the run. The session,
-// base commit and saving run are the associated data: a snapshot only opens as the snapshot of that
-// session, on that commit, saved by that run.
-//
-// Exit status: 0 done; 4 refused (wrong digest or tag, not a snapshot); 2 bad usage; 1 a failure.
+// Encrypt and authenticate a session's snapshot (specs/security-model.md#the-session-key).
+// Usage: seal.mjs encrypt|decrypt IN OUT
+// Env: CLACTION_SNAPSHOT_KEY (base64, 32 B), CLACTION_SESSION_ID, CLACTION_BASE_SHA,
+//      CLACTION_SNAPSHOT_RUN_ID, CLACTION_SNAPSHOT_DIGEST (decrypt only).
+// Format: "CLSNAP1\n" + 12 B IV + AES-256-GCM ciphertext + 16 B tag (AAD: session, base SHA, run id).
+// Exit status: 0 done; 4 refused (wrong digest/tag); 2 usage; 1 error.
 import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { closeSync, createReadStream, createWriteStream, openSync, readSync, renameSync, rmSync, statSync } from "node:fs";
 import { Transform } from "node:stream";
