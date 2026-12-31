@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# claction-cloud: org-owned federated cloud roles via OIDC, inside an Archil sandbox
+# claction-session cloud: org-owned federated cloud roles via OIDC, inside an Archil sandbox
 # (specs/cloud-identity.md, "4. Inside the sandbox").
 #
-#   claction-cloud ls                                           list available org roles (names, provider, load mode)
-#   claction-cloud run ROLE [--token-env VAR] -- CMD [ARG..]    run CMD with ROLE wired via ADC, registry helpers, and optional token env var
+#   claction-session cloud ls                                           list available org roles (names, provider, load mode)
+#   claction-session cloud run ROLE [--token-env VAR] -- CMD [ARG..]    run CMD with ROLE wired via ADC, registry helpers, and optional token env var
 #
 # Never prints raw OIDC JWTs or cloud access tokens to stdout.
 set -euo pipefail
 
 usage() {
-  echo "usage: claction-cloud ls | run ROLE [--token-env VAR] -- COMMAND [ARG..]" >&2
+  echo "usage: claction-session cloud ls | run ROLE [--token-env VAR] -- COMMAND [ARG..]" >&2
   exit 2
 }
-say() { echo "claction-cloud: $*" >&2; }
+say() { echo "claction-session cloud: $*" >&2; }
 fail() { say "$2"; exit "$1"; }
 is_role() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]]; }
 is_token_env() {
@@ -47,10 +47,10 @@ case "${1:-}" in
     [[ $# -eq 1 ]] || usage
     reply=$(ask_ls)
     jq -r 'if (.roles | length) == 0 then "No org cloud role works in this sandbox. An org owner can configure one in Org Settings."
-      else (.roles[] | "\(.name)\t\(.provider)\t\(if .load == "start" then "ambient at start" else "on demand: claction-cloud run \(.name) -- COMMAND" end)") end' <<<"$reply"
+      else (.roles[] | "\(.name)\t\(.provider)\t\(if .load == "start" then "ambient at start" else "on demand: claction-session cloud run \(.name) -- COMMAND" end)") end' <<<"$reply"
     conflict=$(jq -r '(.ambient_conflict // []) | join(", ")' <<<"$reply")
     if [[ -n "$conflict" ]]; then
-      say "multiple ambient roles match this session ($conflict); neither is set as default—use: claction-cloud run ROLE -- COMMAND"
+      say "multiple ambient roles match this session ($conflict); neither is set as default—use: claction-session cloud run ROLE -- COMMAND"
     fi
     ;;
   run)

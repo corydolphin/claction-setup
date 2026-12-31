@@ -11,7 +11,7 @@ const PREFIX = "rk1.";
 const CONTEXT = "claction-vault-login/v1";
 
 function fail(status, message) {
-  process.stderr.write(`claction-vault: ${message}\n`);
+  process.stderr.write(`claction-session vault: ${message}\n`);
   process.exit(status);
 }
 

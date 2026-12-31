@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// claction-preview: runner CLI and local tunnel proxy for session previews.
+// claction-session preview: runner CLI and local tunnel proxy for session previews.
 // See specs/tenancy-and-previews.md#previews and architecture/protocols.md#preview-tunnel-routing.
-// Usage: claction-preview open <port> | close | status | suspend | watch [--follow]
+// Usage: claction-session preview open <port> | close | status | suspend | watch [--follow]
 // Plain Node, no dependencies.
 
 import { spawn } from "node:child_process";
@@ -139,7 +139,7 @@ export function claimedEvent(e) {
   };
 }
 
-// Events: what went wrong for viewers, for `claction-preview watch` (and so for Claude).
+// Events: what went wrong for viewers, for `claction-session preview watch` (and so for Claude).
 
 const EVENTS_MAX_BYTES = 256 * 1024;
 /** The same failure on the same port is recorded once a minute, not once per request. */
@@ -388,7 +388,7 @@ async function api(dir, method, body, query = "", { retries = 2 } = {}) {
 }
 
 async function openPreview(dir, port) {
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("usage: claction-preview open <port>");
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("usage: claction-session preview open <port>");
   const result = await api(dir, "POST", { port, proxy_port: PROXY_PORT });
   const state = { preview_id: result.preview_id, ports: result.ports, proxy_secret: result.proxy_secret, event_secret: result.event_secret ?? undefined, urls: { ...readJson(join(dir, "state.json"), {}).urls, [port]: result.url } };
   writePrivate(join(dir, "state.json"), JSON.stringify(state));
@@ -429,7 +429,7 @@ export async function watch(dir, { follow = false, pollMs = 1000, out = (line) =
       } catch {}
     }
     if (printed && !follow) {
-      out("Run `claction-preview watch` again (in the background) to hear about the next one.");
+      out("Run `claction-session preview watch` again (in the background) to hear about the next one.");
       return;
     }
   }
@@ -470,16 +470,16 @@ async function main(argv) {
   } else if (command === "status") {
     const { urls = {} } = readJson(join(dir, "state.json"), {});
     const lines = Object.entries(urls).map(([port, url]) => `${port}\t${url}`);
-    console.log(lines.length ? lines.join("\n") : "No previews open. Run: claction-preview open <port>");
+    console.log(lines.length ? lines.join("\n") : "No previews open. Run: claction-session preview open <port>");
   } else {
-    console.error("usage: claction-preview open <port> | close | status | suspend | watch [--follow]");
+    console.error("usage: claction-session preview open <port> | close | status | suspend | watch [--follow]");
     process.exitCode = 2;
   }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   main(process.argv.slice(2)).catch((err) => {
-    console.error(`claction-preview: ${err.message}`);
+    console.error(`claction-session preview: ${err.message}`);
     process.exit(1);
   });
 }

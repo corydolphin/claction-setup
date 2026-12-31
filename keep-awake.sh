@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# claction-keep-awake: hold a runner awake past idle timeout via --hold-idle-file.
+# claction-session keep-awake: hold a runner awake past idle timeout via --hold-idle-file.
 # See specs/backends/github-actions.md#commands-available-to-the-session.
-# Usage: claction-keep-awake [<minutes>|off] | keep-awake.sh keeper <pid>
+# Usage: claction-session keep-awake [<minutes>|off] | keep-awake.sh keeper <pid>
 # Env: CLACTION_KEEP_FILE, CLACTION_HOLD_FILE, CLACTION_KEEP_MAX_MIN (60), CLACTION_IDLE_MIN (15),
 #      CLACTION_RUNNER_ENDS_AT, CLACTION_KEEP_POLL_SEC (30).
 # Exit codes: 0 done, 2 usage or over limit.
@@ -36,7 +36,7 @@ case "${1:-}" in
     else
       echo "Normal idle release: the session is released after $idle minutes without user input."
     fi
-    echo "Up to $max minutes can be asked for: claction-keep-awake <minutes>."
+    echo "Up to $max minutes can be asked for: claction-session keep-awake <minutes>."
     runner_end
     ;;
   off | 0)
@@ -45,7 +45,7 @@ case "${1:-}" in
     ;;
   *)
     if ! [[ "$1" =~ ^[0-9]+$ ]]; then
-      echo "usage: claction-keep-awake <minutes> | off | status" >&2
+      echo "usage: claction-session keep-awake <minutes> | off | status" >&2
       exit 2
     fi
     minutes=$((10#$1))

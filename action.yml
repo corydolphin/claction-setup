@@ -27,7 +27,7 @@ inputs:
   keep-awake-max-minutes:
     description: >-
       The longest a session may ask to stay on its runner while the user is quiet: Claude runs
-      `claction-keep-awake <minutes>` in the session when the user wants it kept (they will be back
+      `claction-session keep-awake <minutes>` in the session when the user wants it kept (they will be back
       later, a long job is running). It never goes past max-minutes. "0" turns the command off.
     default: "60"
   session-control:

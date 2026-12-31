@@ -139,7 +139,7 @@ repositories that use LFS. With snapshots on, the runner withholds its built-in 
 ## Previews
 
 When Claude starts a web app in the session (a dev server, Storybook, docs), it can run
-`claction-preview open <port>` to get an HTTPS link for you. Anyone who can read the repository on
+`claction-session preview open <port>` to get an HTTPS link for you. Anyone who can read the repository on
 GitHub can open it after signing in with GitHub (on a public repository, anyone with write access).
 The link goes through a Cloudflare Tunnel that Claction creates for this job and deletes when the job
 ends; on the runner, a small proxy accepts only requests Claction signed for this job, for ports
@@ -147,7 +147,7 @@ Claude opened. Nothing is exposed until Claude opens a port.
 
 If someone opens the link and it doesn't work (the app stopped, it returned a server error, or
 Claction turned them away because they can't access the repository), Claude hears about it:
-it runs `claction-preview watch` in the background, which ends with what happened, and Claude tells
+it runs `claction-session preview watch` in the background, which ends with what happened, and Claude tells
 you and restarts the app. Only the path is recorded, never the query string.
 
 ## Security model

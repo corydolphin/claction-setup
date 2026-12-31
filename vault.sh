@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# claction-vault: runner CLI for on-demand user secrets and logins (specs/vault.md#runner-cli-claction-vault).
-# Usage: claction-vault ls | run NAME [NAME..] -- CMD.. | request NAME | save login/NAME FILE | wait NAME
+# claction-session vault: runner CLI for on-demand user secrets and logins (specs/vault.md#runner-cli-claction-session-vault).
+# Usage: claction-session vault ls | run NAME [NAME..] -- CMD.. | request NAME | save login/NAME FILE | wait NAME
 # Env: CLACTION_ORIGIN, CLACTION_VAULT_TOKEN_FILE, CLACTION_VAULT_KEY_FILE, CLACTION_VAULT_FILES
 # Exit codes: 2 usage, 1 refused, 3 unreachable/busy, else command's own.
 set -euo pipefail
 
 usage() {
-  echo "usage: claction-vault ls | run NAME [NAME..] -- COMMAND [ARG..] | request NAME | save login/NAME FILE | wait NAME" >&2
+  echo "usage: claction-session vault ls | run NAME [NAME..] -- COMMAND [ARG..] | request NAME | save login/NAME FILE | wait NAME" >&2
   exit 2
 }
-say() { echo "claction-vault: $*" >&2; }
+say() { echo "claction-session vault: $*" >&2; }
 fail() { say "$2"; exit "$1"; }
 is_login() { [[ "$1" =~ ^login/[a-z0-9][a-z0-9_-]*$ ]]; }
 is_name() { [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || is_login "$1"; }
@@ -84,7 +84,7 @@ run_with_logins() {
     path=$(jq -er '.path | strings' "$tmp/reply") || fail 1 "Claction sent no path for $name"
     [[ "/$path/" != */../* && "$path" != /* ]] || fail 1 "$name has a path outside the home folder"
     if [[ -e "$HOME/$path" ]] && ! grep -qxF -- "$path" "${CLACTION_VAULT_FILES:?}" 2>/dev/null; then
-      fail 1 "~/$path already exists: this session is signed in on its own. Use the tool directly, or save that login to the vault: claction-vault save $name ~/$path"
+      fail 1 "~/$path already exists: this session is signed in on its own. Use the tool directly, or save that login to the vault: claction-session vault save $name ~/$path"
     fi
     jq -j '.value | strings' "$tmp/reply" > "$tmp/value"
     seal unpack "$name" "$path" < "$tmp/value" > "$tmp/was.$i" || exit 1
@@ -152,18 +152,18 @@ case "${1:-}" in
   ls)
     [[ $# -eq 1 ]] || usage
     reply=$(ask ls)
-    jq -r 'if (.secrets | length) == 0 then "No secret works in this session. Ask the user for one with: claction-vault request NAME"
-      else .secrets[] | "\(.name)\t\(if .load == "start" then "at start: in the environment if it was there when this run began" else "on demand: claction-vault run \(.name) -- COMMAND" end)" end' <<<"$reply"
+    jq -r 'if (.secrets | length) == 0 then "No secret works in this session. Ask the user for one with: claction-session vault request NAME"
+      else .secrets[] | "\(.name)\t\(if .load == "start" then "at start: in the environment if it was there when this run began" else "on demand: claction-session vault run \(.name) -- COMMAND" end)" end' <<<"$reply"
     ;;
   request)
     [[ $# -eq 2 ]] && is_name "$2" || usage
     reply=$(ask request "$2")
     if [[ $(jq -r '.available // false' <<<"$reply") == true ]]; then
-      echo "$2 already works in this session: claction-vault run $2 -- COMMAND"
+      echo "$2 already works in this session: claction-session vault run $2 -- COMMAND"
     else
       echo "Give the user this link (only they can use it, once, for 30 minutes):"
       jq -r .url <<<"$reply"
-      echo "Then run 'claction-vault wait $2' as a background task: it returns when they have approved it."
+      echo "Then run 'claction-session vault wait $2' as a background task: it returns when they have approved it."
     fi
     ;;
   save)
@@ -183,7 +183,7 @@ case "${1:-}" in
     mv -f "$3" "$tmp/saved"
     echo "Give the user this link to approve saving it (only they can use it, once, for 30 minutes):"
     jq -r .url <<<"$reply"
-    echo "Then run 'claction-vault wait $2' as a background task: it returns when they have approved it."
+    echo "Then run 'claction-session vault wait $2' as a background task: it returns when they have approved it."
     echo "~/$path is no longer in this session. If the user does not approve, they have to sign in again."
     ;;
   wait)
@@ -195,7 +195,7 @@ case "${1:-}" in
       reply=$(ask ls) || rc=$?
       # Not while a link for it is open: a login being replaced already works, as the old one.
       if [[ $rc -eq 0 ]] && jq -e --arg n "$2" 'any(.secrets[]; .name == $n) and all((.waiting // [])[]; . != $n)' <<<"$reply" >/dev/null; then
-        echo "$2 works in this session now: claction-vault run $2 -- COMMAND"
+        echo "$2 works in this session now: claction-session vault run $2 -- COMMAND"
         exit 0
       fi
       [[ $rc -eq 0 || $rc -eq 3 ]] || exit "$rc"

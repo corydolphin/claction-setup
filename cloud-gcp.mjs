@@ -1,9 +1,9 @@
 // Sandbox cloud identity helper (specs/cloud-identity.md, "4. Inside the sandbox").
 //
-// Internal helper invoked by claction-cloud (cloud.sh), job.sh, golden builds, Google's ADC
+// Internal helper invoked by claction-session cloud (cloud.sh), job.sh, golden builds, Google's ADC
 // external_account executable mechanism, and docker-credential-claction:
 //   wire-ambient <dir>      fetch available roles, wire ambient ADC/Docker config + <dir>/env + <dir>/summary.json
-//   wire-role <dir> <role>  wire one role's ADC/Docker config + <dir>/env (for claction-cloud run)
+//   wire-role <dir> <role>  wire one role's ADC/Docker config + <dir>/env (for claction-session cloud run)
 //   adc-credential <role>   print AIP-4117 executable credential JSON for Google Cloud auth libraries
 //   docker-helper <op>      Docker credential helper protocol (get | list): direct OIDC -> GCP STS -> IAM exchange
 //
@@ -331,6 +331,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  process.stderr.write(`claction-cloud: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.stderr.write(`claction-session cloud: ${err instanceof Error ? err.message : String(err)}\n`);
   process.exit(1);
 });
