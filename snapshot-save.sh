@@ -49,8 +49,11 @@ fi
 : "${CLACTION_ORIGIN:?CLACTION_ORIGIN is required}" "${CLACTION_ORDER_ID:?CLACTION_ORDER_ID is required}"
 [[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" && -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]] || skip "no OIDC request to ask Claction for the session's key with (permissions: id-token: write)"
 
+now_ms() { local t; t="$(date +%s%3N 2>/dev/null)"; if [[ "$t" =~ ^[0-9]{13,}$ ]]; then printf '%s' "$t"; else printf '%s000' "$(date +%s)"; fi; }
+t_save_start=$(now_ms)
 store="$CLACTION_SNAPSHOT_STORE"
-cleanup() { rm -rf "${plain:?}" "$state/snapshot.tar" "$state/save.log" "$store/snapshot.enc.new"; }
+oidc_file="$state/.diag-oidc"
+cleanup() { rm -rf "${plain:?}" "$state/snapshot.tar" "$state/save.log" "$oidc_file" "$store/snapshot.enc.new"; }
 trap cleanup EXIT
 
 # Ask Claction, with this run's OIDC token. <phase> [digest]
@@ -59,6 +62,7 @@ ask() {
   oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${CLACTION_OIDC_AUDIENCE:-claction}" | jq -r .value) || return 1
   [[ -n "$oidc" && "$oidc" != null ]] || return 1
   [[ -n "${GITHUB_ACTIONS:-}" ]] && echo "::add-mask::$oidc" >&3
+  (umask 077; printf '%s' "$oidc" > "$oidc_file") 2>/dev/null || true
   body=$(jq -nc --arg o "$CLACTION_ORDER_ID" --arg p "$1" --arg d "${2:-}" '{order_id: $o, phase: $p} + (if $d == "" then {} elif $p == "snapshot-failed" then {reason: $d} else {digest: $d} end)')
   # Told to slow down (429), or with Claction unreachable or failing, wait and ask again: this
   # run's snapshot is only restored next time if Claction hears that it was saved.
@@ -78,9 +82,48 @@ ask() {
   return 1
 }
 
+scrub_diag() {
+  LC_ALL=C sed -E \
+    -e '/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,/-----END [A-Z0-9 ]*PRIVATE KEY-----/s/.*/[REDACTED]/' \
+    -e 's/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*/[REDACTED]/g' \
+    -e 's/([Aa]uthorization|[Pp]roxy-[Aa]uthorization|[Xx]-[Aa]rchil-[Tt]oken|[Xx]-[Aa][Pp][Ii]-[Kk]ey|[Xx]-[Aa]uth-[Tt]oken|[Cc]ookie|[Ss]et-[Cc]ookie)[[:space:]]*:[[:space:]]*.*/\1: [REDACTED]/g' \
+    -e 's#([a-zA-Z][a-zA-Z0-9+.-]{1,15}://[^:/@[:space:]]{1,128}:)[^@/[:space:]]{1,256}@#\1[REDACTED]@#g' \
+    -e 's/(cla1|clg1|cld1)\.[A-Za-z0-9._-]{10,}/[REDACTED]/g' \
+    -e 's/(cvt|clt|clp)_[A-Za-z0-9._-]{10,}/[REDACTED]/g' \
+    -e 's/sk-ant-[A-Za-z0-9._-]{10,}/[REDACTED]/g' \
+    -e 's/(^|[^A-Za-z0-9_])key-[A-Za-z0-9_]{24,}/\1[REDACTED]/g' \
+    -e 's/(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}/[REDACTED]/g' \
+    -e 's/github_pat_[A-Za-z0-9_]{16,}/[REDACTED]/g' \
+    -e 's/ya29\.[A-Za-z0-9._-]{16,}/[REDACTED]/g' \
+    -e 's/(AKIA|ASIA)[0-9A-Z]{16}/[REDACTED]/g' \
+    -e 's/eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/[REDACTED]/g' \
+    -e 's/([Bb]earer[[:space:]]+)[A-Za-z0-9._~+\/-]{12,}=*/\1[REDACTED]/g' \
+    -e 's/("[A-Za-z0-9_-]*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee]_?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss]_?[Kk][Ee][Yy]|[Aa][Uu][Tt][Hh]_?[Kk][Ee][Yy]|[Cc][Ll][Ii][Ee][Nn][Tt]_?[Ss][Ee][Cc][Rr][Ee][Tt])"[[:space:]]*:[[:space:]]*)"([^"\\]|\\.)*"/\1"[REDACTED]"/g' \
+    -e 's/([A-Za-z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY|CLIENT_SECRET)[[:space:]]*=[[:space:]]*)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)/\1[REDACTED]/g' 2>/dev/null || true
+}
+
+# Best-effort, time-bounded, fail-open upload of snapshot save timings and log tail (specs/observability.md).
+send_save_diag() {
+  local st="$1" det="${2:-}" oidc dur at logs_json="[]" tail_text body
+  oidc=$(cat "$oidc_file" 2>/dev/null || true)
+  [[ -n "$oidc" ]] || return 0
+  at=$(now_ms)
+  dur=$(( at - t_save_start ))
+  [[ -n "$det" ]] && det=$(printf '%s' "$det" | scrub_diag)
+  if [[ -s "$state/save.log" ]]; then
+    tail_text=$(tail -c 12288 "$state/save.log" 2>/dev/null | tr -d '\000' | scrub_diag || true)
+    [[ -n "$tail_text" ]] && logs_json=$(jq -nc --arg t "$tail_text" '[{stream:"snapshot",text:$t,replace:true}]' 2>/dev/null) || logs_json="[]"
+  fi
+  body=$(jq -nc --arg o "$CLACTION_ORDER_ID" --argjson at "$at" --argjson dur "$dur" --arg st "$st" --arg det "$det" --argjson l "$logs_json" \
+    '{order_id:$o,milestones:[{name:"snapshot_save",at:$at,durationMs:$dur,status:$st} + (if $det != "" then {detail:$det} else {} end)],logs:$l}' 2>/dev/null) || return 0
+  printf '%s' "$body" | curl -sS -m 3 -X POST "$CLACTION_ORIGIN/runner/diagnostics" -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" -d @- >/dev/null 2>&1 || true
+  return 0
+}
+
 # Not saved, and this run's work is lost: tell Claction why (best effort), then skip. <reason>
 fail() {
   ask snapshot-failed "$1" >/dev/null 2>&1 || log "could not tell Claction that this run's save failed"
+  send_save_diag error "${1:0:200}"
   skip "$1"
 }
 
@@ -117,5 +160,6 @@ ask snapshot-saved "$digest" >/dev/null || skip "Claction did not accept the sna
 find "$store" -mindepth 1 -maxdepth 1 ! -name snapshot.enc.new -exec rm -rf {} +
 mv "$store/snapshot.enc.new" "$store/snapshot.enc"
 log "saved and encrypted for run $run_id"
+send_save_diag ok "run $run_id"
 out true
 exit 0

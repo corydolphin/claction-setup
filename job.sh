@@ -22,10 +22,74 @@ if [[ -n "$sandbox_token_file" ]]; then host_name="sandbox"; else host_name="Git
 case "$phase" in claim | run | all) ;; *) echo "[claction] unknown CLACTION_PHASE $phase" >&2; exit 2 ;; esac
 : "${CLACTION_ORIGIN:?CLACTION_ORIGIN is required}"
 
-log() { echo "[claction] $*" >&2; }
+now_ms() { local t; t="$(date +%s%3N 2>/dev/null)"; if [[ "$t" =~ ^[0-9]{13,}$ ]]; then printf '%s' "$t"; else printf '%s000' "$(date +%s)"; fi; }
+log() {
+  echo "[claction] $*" >&2
+  if [[ -n "${work:-}" && -d "${work:-}" ]]; then
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) [claction] $*" >> "$work/diag.log" 2>/dev/null || true
+  fi
+}
 mask() { if [[ -n "${GITHUB_ACTIONS:-}" ]]; then echo "::add-mask::$1"; fi; }
 # Step outputs for the action; a no-op outside Actions.
 output() { if [[ -n "${GITHUB_OUTPUT:-}" ]]; then echo "$1=$2" >> "$GITHUB_OUTPUT"; fi; }
+
+scrub_diag() {
+  LC_ALL=C sed -E \
+    -e '/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,/-----END [A-Z0-9 ]*PRIVATE KEY-----/s/.*/[REDACTED]/' \
+    -e 's/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*/[REDACTED]/g' \
+    -e 's/([Aa]uthorization|[Pp]roxy-[Aa]uthorization|[Xx]-[Aa]rchil-[Tt]oken|[Xx]-[Aa][Pp][Ii]-[Kk]ey|[Xx]-[Aa]uth-[Tt]oken|[Cc]ookie|[Ss]et-[Cc]ookie)[[:space:]]*:[[:space:]]*.*/\1: [REDACTED]/g' \
+    -e 's#([a-zA-Z][a-zA-Z0-9+.-]{1,15}://[^:/@[:space:]]{1,128}:)[^@/[:space:]]{1,256}@#\1[REDACTED]@#g' \
+    -e 's/(cla1|clg1|cld1)\.[A-Za-z0-9._-]{10,}/[REDACTED]/g' \
+    -e 's/(cvt|clt|clp)_[A-Za-z0-9._-]{10,}/[REDACTED]/g' \
+    -e 's/sk-ant-[A-Za-z0-9._-]{10,}/[REDACTED]/g' \
+    -e 's/(^|[^A-Za-z0-9_])key-[A-Za-z0-9_]{24,}/\1[REDACTED]/g' \
+    -e 's/(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}/[REDACTED]/g' \
+    -e 's/github_pat_[A-Za-z0-9_]{16,}/[REDACTED]/g' \
+    -e 's/ya29\.[A-Za-z0-9._-]{16,}/[REDACTED]/g' \
+    -e 's/(AKIA|ASIA)[0-9A-Z]{16}/[REDACTED]/g' \
+    -e 's/eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/[REDACTED]/g' \
+    -e 's/([Bb]earer[[:space:]]+)[A-Za-z0-9._~+\/-]{12,}=*/\1[REDACTED]/g' \
+    -e 's/("[A-Za-z0-9_-]*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee]_?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss]_?[Kk][Ee][Yy]|[Aa][Uu][Tt][Hh]_?[Kk][Ee][Yy]|[Cc][Ll][Ii][Ee][Nn][Tt]_?[Ss][Ee][Cc][Rr][Ee][Tt])"[[:space:]]*:[[:space:]]*)"([^"\\]|\\.)*"/\1"[REDACTED]"/g' \
+    -e 's/([A-Za-z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY|CLIENT_SECRET)[[:space:]]*=[[:space:]]*)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)/\1[REDACTED]/g' 2>/dev/null || true
+}
+
+diag_ms_list=""
+diag_log_stream="harness"
+diag_mark() {
+  local name="$1" dur="${2:-}" st="${3:-ok}" det="${4:-}" at="${5:-$(now_ms)}" item
+  [[ -n "$det" ]] && det=$(printf '%s' "$det" | scrub_diag)
+  item=$(jq -nc --arg n "$name" --argjson at "$at" --arg d "$dur" --arg s "$st" --arg det "$det" \
+    '{name:$n,at:$at} + (if $d != "" then {durationMs:($d|tonumber)} else {} end) + (if $s != "" then {status:$s} else {} end) + (if $det != "" then {detail:$det} else {} end)' 2>/dev/null) || return 0
+  [[ -n "$item" ]] && diag_ms_list="${diag_ms_list:+$diag_ms_list,}$item"
+  return 0
+}
+
+# Best-effort, time-bounded, fail-open upload of milestones and safe harness logs (specs/observability.md).
+diag_send() {
+  local token="$1" log_stream="${2:-}" log_file="${3:-}" mode="${4:-sync}" logs_json="[]" tail_text body
+  [[ -n "$token" && -n "${CLACTION_ORIGIN:-}" && -n "${CLACTION_ORDER_ID:-}" ]] || return 0
+  if [[ -n "$log_stream" && -n "$log_file" && -s "$log_file" ]]; then
+    tail_text=$(tail -c 12288 "$log_file" 2>/dev/null | tr -d '\000' | scrub_diag || true)
+    [[ -n "$tail_text" ]] && logs_json=$(jq -nc --arg s "$log_stream" --arg t "$tail_text" '[{stream:$s,text:$t,replace:true}]' 2>/dev/null) || logs_json="[]"
+  fi
+  if [[ -n "$sandbox_token_file" ]]; then
+    [[ "$CLACTION_ORDER_ID" =~ ^[0-9]+$ ]] || return 0
+    body=$(jq -nc --argjson r "$CLACTION_ORDER_ID" --argjson m "[$diag_ms_list]" --argjson l "$logs_json" '{run:$r,milestones:$m,logs:$l}' 2>/dev/null) || return 0
+  else
+    body=$(jq -nc --arg o "$CLACTION_ORDER_ID" --argjson m "[$diag_ms_list]" --argjson l "$logs_json" '{order_id:$o,milestones:$m,logs:$l}' 2>/dev/null) || return 0
+  fi
+  diag_ms_list=""
+  if [[ "$mode" == async ]]; then
+    ( printf '%s' "$body" | curl -sS -m 3 -X POST "$CLACTION_ORIGIN/runner/diagnostics" \
+        -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+        -d @- >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 &
+  else
+    printf '%s' "$body" | curl -sS -m 3 -X POST "$CLACTION_ORIGIN/runner/diagnostics" \
+      -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+      -d @- >/dev/null 2>&1 || true
+  fi
+  return 0
+}
 
 # This script's state. Under `all` the exec below drops any EXIT trap, so the folder is left for the
 # machine's own cleanup; under `claim` and `run` it is the action's state folder. What is secret goes in
@@ -45,6 +109,9 @@ action_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # stop here unless GITHUB_EVENT_NAME is workflow_dispatch and GITHUB_REF starts with
 # refs/heads/claction/session/, before asking for an OIDC token.
 claim_phase() {
+  local t_claim_start t_oidc_start t_session_start
+  t_claim_start=$(now_ms)
+  diag_mark claim_start "" ok "" "$t_claim_start"
   # Before claiming: a work order is single-use, so a setup mistake must not cost one.
   case "${CLACTION_STORAGE:-}" in
     "" | actions-cache) ;;
@@ -57,7 +124,11 @@ claim_phase() {
     log "requesting OIDC token"
   fi
   local oidc
+  t_oidc_start=$(now_ms)
   oidc=$(run_token "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}")
+  if [[ -z "$sandbox_token_file" ]]; then
+    diag_mark oidc_fetch "$(( $(now_ms) - t_oidc_start ))" ok
+  fi
   mask "$oidc"
 
   # The published action carries a VERSION file (scripts/publish-action.sh); a copy in a repo doesn't.
@@ -65,8 +136,10 @@ claim_phase() {
   setup_version=$(head -c 40 "$action_dir/VERSION" 2>/dev/null | tr -cd 'A-Za-z0-9._+-' || true)
 
   log "asking which session order $CLACTION_ORDER_ID is for"
+  t_session_start=$(now_ms)
   local response
   response=$(ask_claction "$oidc" "$(jq -nc --arg o "$CLACTION_ORDER_ID" --arg v "${setup_version:-dev}" '{order_id: $o, setup_version: $v, phase: "session"}')") || { log "claim refused: $response"; exit 1; }
+  diag_mark session_claim "$(( $(now_ms) - t_session_start ))" ok
   # Preview token is intentionally readable by the session so it can open previews for this job only.
   printf '%s' "$response" > "$work/claim.json"
   local preview_token
@@ -106,6 +179,7 @@ claim_phase() {
     printf 'CLACTION_SNAPSHOT_MISSED_REASON=%q\n' "$missed_reason"
     printf 'CLACTION_ORDER_ID=%q\n' "$CLACTION_ORDER_ID"
   } > "$work/claim.env"
+  diag_send "$oidc" "$diag_log_stream" "$work/diag.log"
 }
 
 # POST /runner/work-order with 5 retries on 429/5xx/network errors (specs/session-lifecycle.md#6-claiming-a-work-order).
@@ -182,6 +256,7 @@ fetch_work_order() {
         [[ -n "$work_order" ]] || { log "Claction sent no work order"; exit 1; }
         mask "$work_order"
         printf '%s' "$work_order" > "$private/work-order"
+        last_oidc="$oidc"
         return 0
         ;;
       202)
@@ -338,6 +413,7 @@ write_state() {
     CLACTION_STATE_DIR "$work"
     CLACTION_ORIGIN "$CLACTION_ORIGIN"
     CLACTION_ORDER_ID "${CLACTION_ORDER_ID:-}"
+    CLACTION_SANDBOX_TOKEN_FILE "$sandbox_token_file"
     CLACTION_SESSION_ID "$CLACTION_SESSION_ID"
     CLACTION_BASE_SHA "$CLACTION_BASE_SHA"
     CLACTION_SNAPSHOT_DIR "$CLACTION_SNAPSHOT_DIR"
@@ -841,7 +917,11 @@ Do not print their values, or write them to files or commits."
   fi
 }
 vault_problem=""
-if ! load_vault; then
+t_step=$(now_ms)
+if load_vault; then
+  diag_mark vault_load "$(( $(now_ms) - t_step ))" ok
+else
+  diag_mark vault_load "$(( $(now_ms) - t_step ))" warn "${vault_problem:-unavailable}"
   rm -f "$variables_file" "$vault_token_file" "$vault_key_file"
   log "vault: unavailable, starting without the user's secrets${vault_problem:+: $vault_problem}"
   add_note "## The user's own secrets are unavailable (Claction vault)
@@ -920,8 +1000,10 @@ fi
 # and decrypted into $work/snapshot before the runner starts; the key is not passed on. Without the
 # key, this run saves nothing: snapshots off.
 if [[ -n "$CLACTION_SNAPSHOT_DIR" ]]; then
+  t_step=$(now_ms)
   if ! key_reply=$(snapshot_key_reply "$oidc_request_url" "$oidc_request_token"); then
     log "snapshots off: Claction did not give this run the session's snapshot key"
+    diag_mark snapshot_decrypt "$(( $(now_ms) - t_step ))" warn "no snapshot key"
     CLACTION_SNAPSHOT_DIR="" CLACTION_BASE_SHA="" snapshot_store=""
     write_state
     if [[ -z "$setup_script" ]]; then rm -f "$hooks_dir/command"; fi
@@ -929,6 +1011,7 @@ if [[ -n "$CLACTION_SNAPSHOT_DIR" ]]; then
     enc="$snapshot_store/snapshot.enc"
     if [[ ! -f "$enc" ]]; then
       log "snapshot: the workspace saved by run $CLACTION_SNAPSHOT_RUN_ID is not in storage (evicted, or its upload failed): starting without it"
+      diag_mark snapshot_decrypt "$(( $(now_ms) - t_step ))" warn "missing in storage"
     else
       rc=0
       CLACTION_SNAPSHOT_KEY=$(jq -r .key <<<"$key_reply") CLACTION_SESSION_ID="$CLACTION_SESSION_ID" CLACTION_BASE_SHA="$CLACTION_BASE_SHA" \
@@ -938,11 +1021,14 @@ if [[ -n "$CLACTION_SNAPSHOT_DIR" ]]; then
         # What a save writes at the top level and nothing else, before anything is extracted.
         if node "$action_dir/tar-check.mjs" "$work/snapshot.tar" --only repo,repos,repos.txt,home.tar,.claction-snapshot --no-symlinks; then
           tar -xf "$work/snapshot.tar" -C "$CLACTION_SNAPSHOT_DIR" && log "snapshot: run $CLACTION_SNAPSHOT_RUN_ID's workspace checked and decrypted"
+          diag_mark snapshot_decrypt "$(( $(now_ms) - t_step ))" ok
         else
           log "snapshot: run $CLACTION_SNAPSHOT_RUN_ID's workspace holds something a save never writes: starting without it"
+          diag_mark snapshot_decrypt "$(( $(now_ms) - t_step ))" warn "unexpected tar contents"
         fi
       else
         log "snapshot: the stored workspace is not the one run $CLACTION_SNAPSHOT_RUN_ID saved (exit $rc): starting without it"
+        diag_mark snapshot_decrypt "$(( $(now_ms) - t_step ))" warn "decrypt exit $rc"
       fi
       rm -f "$work/snapshot.tar"
       unset rc
@@ -987,7 +1073,10 @@ fi
 command_env CLACTION_SNAPSHOT_MAX_MB "${CLACTION_SNAPSHOT_MAX_MB:-4096}"
 
 # The work order, now that nothing slow is left to do.
+last_oidc=""
+t_step=$(now_ms)
 fetch_work_order "$oidc_request_url" "$oidc_request_token"
+diag_mark work_order_claim "$(( $(now_ms) - t_step ))" ok
 unset oidc_request_url oidc_request_token shared_workspace checkout_head
 
 # Ambient org cloud identity (specs/cloud-identity.md, Archil sandboxes only): fetched once the
@@ -995,8 +1084,10 @@ unset oidc_request_url oidc_request_token shared_workspace checkout_head
 cloud_dir="$private/cloud"
 rm -rf "$cloud_dir"
 if [[ -n "$sandbox_token_file" && -s "$vault_token_file" && -f "$action_dir/cloud-gcp.mjs" ]]; then
+  t_step=$(now_ms)
   if CLACTION_ORIGIN="$CLACTION_ORIGIN" CLACTION_CLOUD_TOKEN_FILE="$vault_token_file" \
       node "$action_dir/cloud-gcp.mjs" wire-ambient "$cloud_dir" 2>/dev/null; then
+    diag_mark cloud_identity "$(( $(now_ms) - t_step ))" ok
     cloud_ambient=$(jq -r '.ambientRole // empty' "$cloud_dir/summary.json" 2>/dev/null || true)
     cloud_conflict=$(jq -r '(.ambientConflict // []) | join(", ")' "$cloud_dir/summary.json" 2>/dev/null || true)
     cloud_demand=$(jq -r '[(.roles // [])[] | select(.load == "demand") | "`\(.name)`"] | join(", ")' "$cloud_dir/summary.json" 2>/dev/null || true)
@@ -1014,6 +1105,7 @@ On-demand roles: $cloud_demand. Use \`claction-cloud run ROLE -- COMMAND\`.}"
     fi
     unset cloud_ambient cloud_conflict cloud_demand
   else
+    diag_mark cloud_identity "$(( $(now_ms) - t_step ))" warn "unavailable"
     rm -rf "$cloud_dir"
     log "cloud identity: unavailable, starting without org cloud roles"
     add_note "## Organization cloud identity is unavailable (Claction)
@@ -1032,6 +1124,12 @@ if [[ -f "$variables_file" || -s "$cloud_dir/env" ]]; then install_command_hook;
 if [[ -n "$(ls -A "$hooks_dir" 2>/dev/null)" ]]; then runner_extra+=(--hooks-dir "$hooks_dir"); fi
 
 log "starting runner (HOME=$HOME)"
+if [[ -z "$sandbox_token_file" && -n "$last_oidc" && -x "$hooks_dir/command" ]]; then
+  (umask 077; printf '%s' "$last_oidc" > "$private/diag-oidc") 2>/dev/null || true
+fi
+diag_mark runner_exec "" ok
+diag_send "$last_oidc" "$diag_log_stream" "$work/diag.log" async
+unset last_oidc t_step
 # The save step only saves for a job that got this far: the session was claimed and is about to start here.
 : > "$work/started"
 # The keeper runs beside the runner and stops when it does. This script's PID is the runner's

@@ -15,7 +15,12 @@
 #   CLACTION_SETUP_TIMEOUT_SEC  default 1200
 setup_lib=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 setup="${CLACTION_SETUP_SCRIPT:-}"
+_claction_setup_state=""
+_claction_setup_ms=""
+_claction_setup_rc=""
 if [[ -n "$setup" && -f "$setup" ]]; then
+  _claction_setup_now_ms() { local t; t="$(date +%s%3N 2>/dev/null)"; if [[ "$t" =~ ^[0-9]{13,}$ ]]; then printf '%s' "$t"; else printf '%s000' "$(date +%s)"; fi; }
+  _claction_setup_t0=$(_claction_setup_now_ms)
   setup_dir="${CLACTION_SETUP_DIR:-$setup.d}"
   mkdir -p "$setup_dir/tmp"
   setup_sum=$( (sha256sum "$setup" 2>/dev/null || shasum -a 256 "$setup") | cut -d' ' -f1)
@@ -39,11 +44,15 @@ if [[ -n "$setup" && -f "$setup" ]]; then
       export GITHUB_ENV="$setup_dir/env" GITHUB_PATH="$setup_dir/path" RUNNER_TEMP="$setup_dir/tmp" GITHUB_WORKSPACE="$setup_repo"
       exec ${setup_limit[@]+"${setup_limit[@]}"} bash -eo pipefail "$setup"
     ) < /dev/null >> "$setup_dir/log" 2>&1 || setup_rc=$?
+    _claction_setup_rc="$setup_rc"
+    _claction_setup_ms="$(( $(_claction_setup_now_ms) - _claction_setup_t0 ))"
     if (( setup_rc == 0 )); then
+      _claction_setup_state="ok"
       printf '%s\n' "$setup_sum" > "$setup_dir/done"
       printf '%s\n' "$setup_sum" > "$setup_mark"
       echo "== done" >> "$setup_dir/log"
     else
+      _claction_setup_state="failed"
       echo "== failed (exit $setup_rc)" >> "$setup_dir/log"
       echo "[claction] the setup script failed (exit $setup_rc); starting the session anyway. It runs again at the next start" >&2
     fi
@@ -56,6 +65,9 @@ if [[ -n "$setup" && -f "$setup" ]]; then
       unset -f log use_repo_hooks
     fi
     unset setup_limit setup_rc
+  else
+    _claction_setup_state="skipped"
+    _claction_setup_ms="$(( $(_claction_setup_now_ms) - _claction_setup_t0 ))"
   fi
   while IFS= read -r _claction_entry || [[ -n "$_claction_entry" ]]; do
     if [[ "$_claction_entry" == *=* && "${_claction_entry%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then export "${_claction_entry?}"; fi
@@ -64,6 +76,7 @@ if [[ -n "$setup" && -f "$setup" ]]; then
     if [[ "$_claction_entry" == /* ]]; then PATH="$_claction_entry:$PATH"; fi
   done < "$setup_dir/path"
   export PATH
-  unset _claction_entry setup_dir setup_sum setup_repo setup_mark
+  unset -f _claction_setup_now_ms
+  unset _claction_entry _claction_setup_t0 setup_dir setup_sum setup_repo setup_mark
 fi
 unset setup setup_lib
